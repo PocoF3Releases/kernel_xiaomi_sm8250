@@ -997,6 +997,7 @@ int dsi_panel_read_greenish_gamma_setting(struct dsi_panel *panel)
 			if (rc <= 0) {
 				pr_err("[%s]failed to read 1st greenish_gamma, rc=%d\n", panel->name, rc);
 				retval = -EAGAIN;
+				goto error;
 			} else {
 				pr_info("greenish gamma read result 1st para %x, %x\n",
 					greenish_gamma_read.rbuf[0], greenish_gamma_read.rbuf[1]);
@@ -1033,6 +1034,7 @@ int dsi_panel_read_greenish_gamma_setting(struct dsi_panel *panel)
 			if (rc <= 0) {
 				pr_err("[%s]failed to read 2nd greenish_gamma, rc=%d\n", panel->name, rc);
 				retval = -EAGAIN;
+				goto error;
 			} else {
 				pr_info("greenish gamma read result 2nd para %x, %x\n",
 					greenish_gamma_read.rbuf[0], greenish_gamma_read.rbuf[1]);
@@ -1069,6 +1071,7 @@ int dsi_panel_read_greenish_gamma_setting(struct dsi_panel *panel)
 			if (rc <= 0) {
 				pr_err("[%s]failed to read 3rd greenish_gamma, rc=%d\n", panel->name, rc);
 				retval = -EAGAIN;
+				goto error;
 			} else {
 				pr_info("greenish gamma read result 3rd para %x, %x\n",
 					greenish_gamma_read.rbuf[0], greenish_gamma_read.rbuf[1]);
@@ -1105,6 +1108,7 @@ int dsi_panel_read_greenish_gamma_setting(struct dsi_panel *panel)
 			if (rc <= 0) {
 				pr_err("[%s]failed to read 4th greenish_gamma, rc=%d\n", panel->name, rc);
 				retval = -EAGAIN;
+				goto error;
 			} else {
 				pr_info("greenish gamma read result 4th para %x, %x\n",
 					greenish_gamma_read.rbuf[0], greenish_gamma_read.rbuf[1]);
@@ -1141,6 +1145,7 @@ int dsi_panel_read_greenish_gamma_setting(struct dsi_panel *panel)
 			if (rc <= 0) {
 				pr_err("[%s]failed to read 5th greenish_gamma, rc=%d\n", panel->name, rc);
 				retval = -EAGAIN;
+				goto error;
 			} else {
 				pr_info("greenish gamma read result 5th para %x, %x\n",
 					greenish_gamma_read.rbuf[0], greenish_gamma_read.rbuf[1]);
@@ -1177,6 +1182,7 @@ int dsi_panel_read_greenish_gamma_setting(struct dsi_panel *panel)
 			if (rc <= 0) {
 				pr_err("[%s]failed to read 6th greenish_gamma, rc=%d\n", panel->name, rc);
 				retval = -EAGAIN;
+				goto error;
 			} else {
 				pr_info("greenish gamma read result 6th para %x, %x\n",
 					greenish_gamma_read.rbuf[0], greenish_gamma_read.rbuf[1]);
@@ -1737,9 +1743,8 @@ int mi_dsi_panel_read_lhbm_white_reg(struct dsi_panel *panel, int fod_lhbm_white
 
 	fod_lhbm_white_cfg = &panel->mi_cfg.fod_lhbm_white_cfg[fod_lhbm_white_state];
 	if (fod_lhbm_white_cfg->update_done) {
-		pr_debug("fod lhbm %d param already updated\n",fod_lhbm_white_state);
-		rc = 0;
-		goto error;
+		pr_debug("fod lhbm %d param already updated\n", fod_lhbm_white_state);
+		return 0;
 	}
 
 	switch(fod_lhbm_white_state) {
@@ -1848,9 +1853,20 @@ int mi_dsi_panel_read_lhbm_white_param(struct dsi_panel *panel)
 {
 	int rc = 0;
 	int retval = 0;
-	struct dsi_display *display = to_dsi_display(panel->host);
+	struct dsi_display *display;
 
-	if (!panel || !panel->cur_mode || !panel->cur_mode->priv_info ||!display) {
+	if (!panel)
+		return -EINVAL;
+
+	if (!panel->mi_cfg.local_hbm_enabled ||
+	    !panel->mi_cfg.fod_lhbm_white_update_flag)
+		return 0;
+
+	if (!panel->host)
+		return -EINVAL;
+
+	display = to_dsi_display(panel->host);
+	if (!panel->cur_mode || !panel->cur_mode->priv_info || !display) {
 		pr_err("invalid params\n");
 		return -EAGAIN;
 	}
