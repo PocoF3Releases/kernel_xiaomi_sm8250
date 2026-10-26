@@ -430,7 +430,6 @@ void rmnet_shs_wq_create_new_flow(struct rmnet_shs_skbn_s *node_p)
 				node_p, node_p->hstats);
 }
 
-
 /* Compute the average pps for a flow based on tuning param
  * Often when we decide to switch from a small cluster core,
  * it is because of the heavy traffic on that core. In such
@@ -1334,7 +1333,6 @@ int rmnet_shs_wq_set_flow_segmentation(u32 hash_to_set, u8 segs_per_skb)
 	return 0;
 }
 
-
 /* Comparison function to sort gold flow loads - based on flow avg_pps
  * return -1 if a is before b, 1 if a is after b, 0 if equal
  */
@@ -1378,7 +1376,6 @@ int cmp_fn_cpu_pps(void *priv, struct list_head *a, struct list_head *b)
 
 	return 0;
 }
-
 
 /* Prints cpu stats and flows to dmesg for debugging */
 void rmnet_shs_wq_debug_print_flows(void)
@@ -1733,7 +1730,6 @@ int rmnet_shs_wq_get_perf_cpu_new_flow(struct net_device *dev)
 	return cpu_assigned;
 }
 
-
 static int rmnet_shs_wq_time_check(time_t time, int num_flows)
 {
 
@@ -1806,7 +1802,7 @@ void rmnet_shs_wq_cleanup_hash_tbl(u8 force_clean)
 
 }
 
-void rmnet_shs_wq_update_ep_rps_msk(struct rmnet_shs_wq_ep_s *ep)
+static void rmnet_shs_wq_update_ep_rps_msk(struct rmnet_shs_wq_ep_s *ep)
 {
 	struct rps_map *map;
 	u8 len = 0;
@@ -1820,6 +1816,7 @@ void rmnet_shs_wq_update_ep_rps_msk(struct rmnet_shs_wq_ep_s *ep)
 	if (!ep->ep) {
 		pr_info(" rmnet_shs invalid state %p", ep->ep);
 		rmnet_shs_crit_err[RMNET_SHS_WQ_EP_ACCESS_ERR]++;
+		rcu_read_unlock();
 		return;
 	}
 	map = rcu_dereference(ep->ep->_rx->rps_map);
