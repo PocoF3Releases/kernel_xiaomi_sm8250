@@ -100,7 +100,6 @@ static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
 	get_online_cpus();
 	for_each_cpu(i, limit_mask) {
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, i);
-
 		if (cpufreq_get_policy(&policy, i))
 			continue;
 
@@ -111,7 +110,6 @@ static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
 			cpumask_clear_cpu(j, limit_mask);
 	}
 	put_online_cpus();
-
 	return 0;
 }
 
@@ -507,6 +505,10 @@ static int __init msm_performance_init(void)
 		"msm_performance_cpu_hotplug",
 		hotplug_notify,
 		NULL);
+	if (rc < 0) {
+		cpufreq_unregister_notifier(&perf_cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
+		return rc;
+	}
 
 	init_events_group();
 	init_notify_group();
