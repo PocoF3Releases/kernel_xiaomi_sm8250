@@ -209,6 +209,7 @@
 #define FIRST_LOG_CURRENT_v2_OFFSET	0
 
 #define DEFAULT_FFC_TERM_CURRENT	1000
+#define FG_GEN4_MAX_REPL_TEMP_ZONES	4
 static struct fg_irq_info fg_irqs[FG_GEN4_IRQ_MAX];
 
 /* DT parameters for FG device */
@@ -928,6 +929,51 @@ static int fg_gen4_get_battery_temp(struct fg_dev *fg, int *val)
 	return 0;
 }
 
+#define REPL_BOARD_TEMP_MIN_DECIDEGC	(-400)
+#define REPL_BOARD_TEMP_MAX_DECIDEGC	1200
+
+/*
+ * Unidentified replacement packs may not carry a thermistor matching the
+ * shared profile, so their reading cannot be trusted to show heating.
+ * Report at least the hottest valid board thermistor near the battery.
+ * Identified packs and the FG's internal algorithms keep the pack reading.
+ */
+static int fg_gen4_get_reported_batt_temp(struct fg_dev *fg, int *val)
+{
+	struct fg_gen4_chip *chip = container_of(fg, struct fg_gen4_chip, fg);
+	struct thermal_zone_device *tz;
+	int i, rc, board_temp;
+
+	rc = fg_gen4_get_battery_temp(fg, val);
+	if (rc < 0 || fg->fake_temp != -EINVAL ||
+	    !READ_ONCE(chip->replacement_profile_fallback))
+		return rc;
+
+	for (i = 0; i < chip->dt.replacement_temp_zone_count; i++) {
+		tz = READ_ONCE(chip->replacement_tz[i]);
+		if (!tz) {
+			tz = thermal_zone_get_zone_by_name(
+					chip->dt.replacement_temp_zones[i]);
+			/* The ADC thermal zones may register after the FG. */
+			if (IS_ERR(tz))
+				continue;
+			WRITE_ONCE(chip->replacement_tz[i], tz);
+		}
+
+		if (thermal_zone_get_temp(tz, &board_temp))
+			continue;
+
+		board_temp /= 100;
+		if (board_temp < REPL_BOARD_TEMP_MIN_DECIDEGC ||
+		    board_temp > REPL_BOARD_TEMP_MAX_DECIDEGC)
+			continue;
+
+		*val = max(*val, board_temp);
+	}
+
+	return 0;
+}
+
 static int fg_gen4_tz_get_temp(void *data, int *temperature)
 {
 	struct fg_dev *fg = (struct fg_dev *)data;
@@ -936,7 +982,7 @@ static int fg_gen4_tz_get_temp(void *data, int *temperature)
 	if (!temperature)
 		return -EINVAL;
 
-	rc = fg_gen4_get_battery_temp(fg, &temp);
+	rc = fg_gen4_get_reported_batt_temp(fg, &temp);
 	if (rc < 0)
 		return rc;
 
@@ -5478,7 +5524,7 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_get_sram_prop(fg, FG_SRAM_IBAT_FLT, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
-		rc = fg_gen4_get_battery_temp(fg, &pval->intval);
+		rc = fg_gen4_get_reported_batt_temp(fg, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_RESISTANCE:
 		rc = fg_get_battery_resistance(fg, &pval->intval);
@@ -7572,9 +7618,20 @@ static void soc_monitor_work(struct work_struct *work)
 	if (rc < 0)
 		pr_err("failed to get battery capacity, rc=%d\n", rc);
 
-	rc = fg_gen4_get_battery_temp(fg, &fg->param.batt_temp);
+	rc = fg_gen4_get_reported_batt_temp(fg, &fg->param.batt_temp);
 	if (rc < 0)
 		pr_err("failed to get battery temperature, rc=%d\n", rc);
+
+	/*
+	 * Board-led changes do not raise the FG delta-temperature interrupt;
+	 * let JEITA observe them once they move by at least 1 degC.
+	 */
+	if (!rc && READ_ONCE(chip->replacement_profile_fallback) &&
+	    chip->dt.replacement_temp_zone_count && fg->batt_psy &&
+	    abs(fg->param.batt_temp - chip->replacement_temp_notified) >= 10) {
+		chip->replacement_temp_notified = fg->param.batt_temp;
+		power_supply_changed(fg->batt_psy);
+	}
 
 	if (chip->dt.cutoff_voltage_adjust_enable) {
 		if (fg->param.batt_temp < LOW_DISCHARGE_TEMP_TRH ) {
