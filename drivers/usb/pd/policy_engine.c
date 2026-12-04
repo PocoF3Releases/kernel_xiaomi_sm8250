@@ -412,6 +412,7 @@ struct usbpd {
 	struct list_head	rx_q;
 	spinlock_t		rx_lock;
 	struct rx_msg		*rx_ext_msg;
+	u8			next_rx_chunk;
 
 	u32			received_pdos[PD_MAX_DATA_OBJ];
 	u16			src_cap_id;
@@ -1276,10 +1277,20 @@ static void phy_sig_received(struct usbpd *pd, enum pd_sig_type sig)
 struct pd_request_chunk {
 	struct work_struct	w;
 	struct usbpd		*pd;
+	struct rx_msg		*rx_msg;
 	u8			msg_type;
 	u8			chunk_num;
 	enum pd_sop_type	sop;
 };
+
+static void pd_discard_rx_ext_msg_locked(struct usbpd *pd,
+		struct rx_msg *rx_msg)
+{
+	if (pd->rx_ext_msg == rx_msg)
+		pd->rx_ext_msg = NULL;
+	kfree(rx_msg);
+	pd->next_rx_chunk = 0;
+}
 
 static void pd_request_chunk_work(struct work_struct *w)
 {
@@ -1302,10 +1313,12 @@ static void pd_request_chunk_work(struct work_struct *w)
 
 		/* queue what we have anyway */
 		spin_lock_irqsave(&pd->rx_lock, flags);
-		list_add_tail(&pd->rx_ext_msg->entry, &pd->rx_q);
+		if (pd->rx_ext_msg == req->rx_msg) {
+			list_add_tail(&pd->rx_ext_msg->entry, &pd->rx_q);
+			pd->rx_ext_msg = NULL;
+			pd->next_rx_chunk = 0;
+		}
 		spin_unlock_irqrestore(&pd->rx_lock, flags);
-
-		pd->rx_ext_msg = NULL;
 	}
 
 	kfree(req);
@@ -1315,13 +1328,24 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 		size_t len, enum pd_sop_type sop)
 {
 	struct rx_msg *rx_msg;
-	u16 bytes_to_copy;
-	u16 ext_hdr = *(u16 *)buf;
+	unsigned long flags;
+	size_t bytes_remaining, bytes_to_copy, chunk_offset;
+	u16 ext_hdr;
 	u8 chunk_num;
+
+	spin_lock_irqsave(&pd->rx_lock, flags);
+
+	if (len < sizeof(ext_hdr)) {
+		usbpd_err(&pd->dev, "extended message missing header\n");
+		pd_discard_rx_ext_msg_locked(pd, pd->rx_ext_msg);
+		goto unlock_rx;
+	}
+
+	ext_hdr = *(u16 *)buf;
 
 	if (!PD_MSG_EXT_HDR_IS_CHUNKED(ext_hdr)) {
 		usbpd_err(&pd->dev, "unchunked extended messages unsupported\n");
-		return NULL;
+		goto unlock_rx;
 	}
 
 	/* request for next Tx chunk */
@@ -1331,23 +1355,26 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 				pd->next_tx_chunk) {
 			usbpd_err(&pd->dev, "invalid request chunk ext header 0x%02x\n",
 					ext_hdr);
-			return NULL;
+			goto unlock_rx;
 		}
 
 		if (!completion_done(&pd->tx_chunk_request))
 			complete(&pd->tx_chunk_request);
 
-		return NULL;
+		goto unlock_rx;
 	}
 
 	chunk_num = PD_MSG_EXT_HDR_CHUNK_NUM(ext_hdr);
 	if (!chunk_num) {
+		/* A new first chunk supersedes any incomplete message. */
+		pd_discard_rx_ext_msg_locked(pd, pd->rx_ext_msg);
+
 		/* allocate new message if first chunk */
 		rx_msg = kzalloc(sizeof(*rx_msg) +
 				PD_MSG_EXT_HDR_DATA_SIZE(ext_hdr),
 				GFP_ATOMIC);
 		if (!rx_msg)
-			return NULL;
+			goto unlock_rx;
 
 		rx_msg->hdr = header;
 		rx_msg->data_len = PD_MSG_EXT_HDR_DATA_SIZE(ext_hdr);
@@ -1359,11 +1386,29 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 	} else {
 		if (!pd->rx_ext_msg) {
 			usbpd_err(&pd->dev, "missing first rx_ext_msg chunk\n");
-			return NULL;
+			pd->next_rx_chunk = 0;
+			goto unlock_rx;
 		}
 
 		rx_msg = pd->rx_ext_msg;
+		if (chunk_num != pd->next_rx_chunk) {
+			usbpd_err(&pd->dev,
+				"unexpected rx_ext_msg chunk %u, expected %u\n",
+				chunk_num, pd->next_rx_chunk);
+			pd_discard_rx_ext_msg_locked(pd, rx_msg);
+			goto unlock_rx;
+		}
 	}
+
+	chunk_offset = (size_t)chunk_num * PD_MAX_EXT_MSG_LEGACY_LEN;
+	if (rx_msg->data_len && chunk_offset >= rx_msg->data_len) {
+		usbpd_err(&pd->dev, "rx_ext_msg chunk offset out of bounds\n");
+		pd_discard_rx_ext_msg_locked(pd, rx_msg);
+		goto unlock_rx;
+	}
+
+	bytes_remaining = rx_msg->data_len ?
+			rx_msg->data_len - chunk_offset : 0;
 
 	/*
 	 * The amount to copy is derived as follows:
@@ -1372,23 +1417,28 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 	 * - for chunks 0..N-2, copy 26 bytes
 	 * - for the last chunk (N-1), copy the remainder
 	 */
-	bytes_to_copy =
-		min((rx_msg->data_len - chunk_num * PD_MAX_EXT_MSG_LEGACY_LEN),
+	bytes_to_copy = min_t(size_t, bytes_remaining,
 			PD_MAX_EXT_MSG_LEGACY_LEN);
 
 	/* check against received length to avoid overrun */
 	if (bytes_to_copy > len - sizeof(ext_hdr)) {
-		usbpd_warn(&pd->dev, "not enough bytes in chunk, expected:%u received:%lu\n",
+		usbpd_warn(&pd->dev, "not enough bytes in chunk, expected:%zu received:%zu\n",
 			bytes_to_copy, len - sizeof(ext_hdr));
 		bytes_to_copy = len - sizeof(ext_hdr);
 	}
 
-	memcpy(rx_msg->payload + chunk_num * PD_MAX_EXT_MSG_LEGACY_LEN, buf + 2,
-			bytes_to_copy);
+	if (bytes_to_copy > rx_msg->data_len - chunk_offset) {
+		usbpd_err(&pd->dev, "rx_ext_msg chunk length out of bounds\n");
+		pd_discard_rx_ext_msg_locked(pd, rx_msg);
+		goto unlock_rx;
+	}
+
+	if (bytes_to_copy)
+		memcpy(rx_msg->payload + chunk_offset, buf + sizeof(ext_hdr),
+				bytes_to_copy);
 
 	/* request next chunk? */
-	if ((rx_msg->data_len - chunk_num * PD_MAX_EXT_MSG_LEGACY_LEN) >
-			PD_MAX_EXT_MSG_LEGACY_LEN) {
+	if (bytes_remaining > PD_MAX_EXT_MSG_LEGACY_LEN) {
 		struct pd_request_chunk *req;
 
 		if (pd->rx_ext_msg && pd->rx_ext_msg != rx_msg) {
@@ -1397,6 +1447,7 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 		}
 
 		pd->rx_ext_msg = rx_msg;
+		pd->next_rx_chunk = chunk_num + 1;
 
 		req = kzalloc(sizeof(*req), GFP_ATOMIC);
 		if (!req)
@@ -1404,11 +1455,14 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 
 		INIT_WORK(&req->w, pd_request_chunk_work);
 		req->pd = pd;
+		req->rx_msg = rx_msg;
 		req->msg_type = PD_MSG_HDR_TYPE(header);
 		req->chunk_num = chunk_num + 1;
 		req->sop = sop;
-		if (usbpd_queue_work(pd, pd->wq, &req->w))
+		if (usbpd_queue_work(pd, pd->wq, &req->w)) {
+			spin_unlock_irqrestore(&pd->rx_lock, flags);
 			return NULL;
+		}
 
 		kfree(req);
 		goto queue_rx;
@@ -1416,7 +1470,13 @@ static struct rx_msg *pd_ext_msg_received(struct usbpd *pd, u16 header, u8 *buf,
 
 queue_rx:
 	pd->rx_ext_msg = NULL;
+	pd->next_rx_chunk = 0;
+	spin_unlock_irqrestore(&pd->rx_lock, flags);
 	return rx_msg;	/* queue it for usbpd_sm */
+
+unlock_rx:
+	spin_unlock_irqrestore(&pd->rx_lock, flags);
+	return NULL;
 }
 
 static void handle_vdm_rx(struct usbpd *pd, struct rx_msg *rx_msg);
