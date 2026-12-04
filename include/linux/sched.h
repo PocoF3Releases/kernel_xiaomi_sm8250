@@ -1158,6 +1158,7 @@ struct task_struct {
 	unsigned int			sas_ss_flags;
 
 	struct callback_head		*task_works;
+	struct callback_head		*exit_works;
 
 	struct audit_context		*audit_context;
 #ifdef CONFIG_AUDITSYSCALL

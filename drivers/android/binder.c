@@ -51,6 +51,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/completion.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
@@ -67,6 +68,7 @@
 #include <linux/sched/mm.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
+#include <linux/task_work.h>
 #include <linux/uaccess.h>
 #include <linux/pid_namespace.h>
 #include <linux/security.h>
@@ -610,6 +612,9 @@ enum {
  *                        when outstanding transactions are cleaned up
  *                        (protected by @proc->inner_lock)
  * @task:                 struct task_struct for this thread
+ * @exit_work:            task-exit callback that releases this thread
+ * @exit_work_done:       completion for final-close races with task exit
+ * @exit_active_txns:     active transactions found by exit cleanup
  *
  * Bookkeeping structure for binder threads.
  */
@@ -631,6 +636,9 @@ struct binder_thread {
 	atomic_t tmp_ref;
 	bool is_dead;
 	struct task_struct *task;
+	struct callback_head exit_work;
+	struct completion exit_work_done;
+	int exit_active_txns;
 };
 
 struct binder_transaction {
@@ -954,6 +962,7 @@ binder_defer_work(struct binder_proc *proc, enum binder_deferred_state defer);
 static void binder_free_thread(struct binder_thread *thread);
 static void binder_free_proc(struct binder_proc *proc);
 static void binder_inc_node_tmpref_ilocked(struct binder_node *node);
+static void binder_thread_exit_work(struct callback_head *work);
 
 static int task_get_unused_fd_flags(struct binder_proc *proc, int flags)
 {
@@ -4828,11 +4837,16 @@ static struct binder_thread *binder_get_thread_ilocked(
 	if (!new_thread)
 		return NULL;
 	thread = new_thread;
-	binder_stats_created(BINDER_STAT_THREAD);
 	thread->proc = proc;
 	thread->pid = current->pid;
-	get_task_struct(current);
 	thread->task = current;
+	init_completion(&thread->exit_work_done);
+	init_task_work(&thread->exit_work, binder_thread_exit_work);
+	if (task_work_add_exit(current, &thread->exit_work))
+		return NULL;
+
+	binder_stats_created(BINDER_STAT_THREAD);
+	get_task_struct(current);
 	atomic_set(&thread->tmp_ref, 0);
 	init_waitqueue_head(&thread->wait);
 	INIT_LIST_HEAD(&thread->todo);
@@ -4901,12 +4915,18 @@ static void binder_free_thread(struct binder_thread *thread)
 }
 
 static int binder_thread_release(struct binder_proc *proc,
-				 struct binder_thread *thread)
+				 struct binder_thread *thread,
+				 bool task_exit)
 {
 	struct binder_transaction *t;
 	struct binder_transaction *send_reply = NULL;
 	int active_transactions = 0;
 	struct binder_transaction *last_t = NULL;
+
+	/* Once exit owns the callback, only that callback may free thread. */
+	if (!task_exit &&
+	    !task_work_cancel_exit(thread->task, &thread->exit_work))
+		return -EINPROGRESS;
 
 	binder_inner_proc_lock(thread->proc);
 	/*
@@ -4982,6 +5002,20 @@ static int binder_thread_release(struct binder_proc *proc,
 	binder_release_work(proc, &thread->todo);
 	binder_thread_dec_tmpref(thread);
 	return active_transactions;
+}
+
+static void binder_thread_exit_work(struct callback_head *work)
+{
+	struct binder_thread *thread = container_of(work,
+						    struct binder_thread,
+						    exit_work);
+
+	/* Keep the callback storage alive until the callback returns. */
+	atomic_inc(&thread->tmp_ref);
+	thread->exit_active_txns = binder_thread_release(thread->proc, thread,
+							      true);
+	complete_all(&thread->exit_work_done);
+	binder_thread_dec_tmpref(thread);
 }
 
 static __poll_t binder_poll(struct file *filp,
@@ -5358,7 +5392,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case BINDER_THREAD_EXIT:
 		binder_debug(BINDER_DEBUG_THREADS, "%d:%d exit\n",
 			     proc->pid, thread->pid);
-		binder_thread_release(proc, thread);
+		binder_thread_release(proc, thread, false);
 		thread = NULL;
 		break;
 	case BINDER_VERSION: {
@@ -5851,11 +5885,20 @@ static void binder_deferred_release(struct binder_proc *proc)
 	active_transactions = 0;
 	while ((n = rb_first(&proc->threads))) {
 		struct binder_thread *thread;
+		int released_txns;
 
 		thread = rb_entry(n, struct binder_thread, rb_node);
+		/* Pin thread if task exit already detached its callback. */
+		atomic_inc(&thread->tmp_ref);
 		binder_inner_proc_unlock(proc);
 		threads++;
-		active_transactions += binder_thread_release(proc, thread);
+		released_txns = binder_thread_release(proc, thread, false);
+		if (released_txns == -EINPROGRESS) {
+			wait_for_completion(&thread->exit_work_done);
+			released_txns = thread->exit_active_txns;
+		}
+		active_transactions += released_txns;
+		binder_thread_dec_tmpref(thread);
 		binder_inner_proc_lock(proc);
 	}
 
