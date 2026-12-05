@@ -4,6 +4,8 @@
  */
 
 #include <linux/module.h>
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
 #include <cam_sensor_cmn_header.h>
 #include "cam_sensor_core.h"
 #include "cam_sensor_util.h"
@@ -11,6 +13,84 @@
 #include "cam_trace.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
+
+/* Upper bound on registers in one CAM_UPDATE_REG / CAM_READ_REG request */
+#define CAM_SENSOR_MAX_USER_REG_SIZE 8192
+
+static void cam_sensor_clear_reg_owner(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	put_pid(s_ctrl->reg_owner_tgid);
+	s_ctrl->reg_owner_tgid = NULL;
+}
+
+static int cam_sensor_record_probed_slave(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	switch (s_ctrl->io_master_info.master_type) {
+	case CCI_MASTER:
+		if (!s_ctrl->io_master_info.cci_client)
+			return -EINVAL;
+
+		s_ctrl->probed_slave_addr =
+			s_ctrl->io_master_info.cci_client->sid;
+		break;
+	case I2C_MASTER:
+		if (!s_ctrl->io_master_info.client)
+			return -EINVAL;
+
+		s_ctrl->probed_slave_addr = s_ctrl->io_master_info.client->addr;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int cam_sensor_validate_reg_access(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	bool target_matches_probe = false;
+
+	if (!s_ctrl->is_probe_succeed ||
+		(s_ctrl->sensor_state != CAM_SENSOR_ACQUIRE &&
+		s_ctrl->sensor_state != CAM_SENSOR_CONFIG &&
+		s_ctrl->sensor_state != CAM_SENSOR_START) ||
+		s_ctrl->bridge_intf.device_hdl < 0 ||
+		s_ctrl->bridge_intf.session_hdl < 0) {
+		CAM_WARN(CAM_SENSOR,
+			"Raw register access without an acquired sensor");
+		return -EINVAL;
+	}
+
+	if (!s_ctrl->reg_owner_tgid ||
+		s_ctrl->reg_owner_tgid != task_tgid(current)) {
+		CAM_WARN(CAM_SENSOR,
+			"Raw register access attempted by non-owner");
+		return -EACCES;
+	}
+
+	switch (s_ctrl->io_master_info.master_type) {
+	case CCI_MASTER:
+		target_matches_probe = s_ctrl->io_master_info.cci_client &&
+			(s_ctrl->io_master_info.cci_client->sid ==
+			s_ctrl->probed_slave_addr);
+		break;
+	case I2C_MASTER:
+		target_matches_probe = s_ctrl->io_master_info.client &&
+			(s_ctrl->io_master_info.client->addr ==
+			s_ctrl->probed_slave_addr);
+		break;
+	default:
+		break;
+	}
+
+	if (!target_matches_probe) {
+		CAM_WARN(CAM_SENSOR,
+			"Raw register access attempted on unprobed target");
+		return -EACCES;
+	}
+
+	return 0;
+}
 
 
 static void cam_sensor_update_req_mgr(
@@ -570,6 +650,8 @@ void cam_sensor_shutdown(struct cam_sensor_ctrl_t *s_ctrl)
 		&s_ctrl->sensordata->power_info;
 	int rc = 0;
 
+	cam_sensor_clear_reg_owner(s_ctrl);
+
 	if ((s_ctrl->sensor_state == CAM_SENSOR_INIT) &&
 		(s_ctrl->is_probe_succeed == 0))
 		return;
@@ -716,6 +798,13 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 			goto free_power_settings;
 		}
 
+		rc = cam_sensor_record_probed_slave(s_ctrl);
+		if (rc < 0) {
+			CAM_ERR(CAM_SENSOR, "Failed to record probed target");
+			cam_sensor_power_down(s_ctrl);
+			goto free_power_settings;
+		}
+
 		CAM_INFO(CAM_SENSOR,
 			"Probe success,slot:%d,slave_addr:0x%x,sensor_id:0x%x",
 			s_ctrl->soc_info.index,
@@ -789,6 +878,13 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 		}
 
 		s_ctrl->sensor_state = CAM_SENSOR_ACQUIRE;
+		cam_sensor_clear_reg_owner(s_ctrl);
+		/*
+		 * Raw register payloads carry no session or device handle.  Bind
+		 * them to the acquiring process without changing the legacy ABI;
+		 * all worker threads in that process share this TGID.
+		 */
+		s_ctrl->reg_owner_tgid = get_pid(task_tgid(current));
 		s_ctrl->last_flush_req = 0;
 		CAM_INFO(CAM_SENSOR,
 			"CAM_ACQUIRE_DEV Success, sensor_id:0x%x,sensor_slave_addr:0x%x",
@@ -860,6 +956,7 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 		s_ctrl->bridge_intf.session_hdl = -1;
 
 		s_ctrl->sensor_state = CAM_SENSOR_INIT;
+		cam_sensor_clear_reg_owner(s_ctrl);
 		CAM_INFO(CAM_SENSOR,
 			"CAM_RELEASE_DEV Success, sensor_id:0x%x,sensor_slave_addr:0x%x",
 			s_ctrl->sensordata->slave_info.sensor_id,
@@ -1006,13 +1103,30 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 		struct cam_sensor_i2c_reg_array *i2c_reg_setting = NULL;
 		int i = 0;
 
-		rc = copy_from_user(&user_reg_setting, (void __user *)(cmd->handle), sizeof(user_reg_setting));
-		if (rc < 0) {
+		rc = cam_sensor_validate_reg_access(s_ctrl);
+		if (rc < 0)
+			goto release_mutex;
+
+		if (copy_from_user(&user_reg_setting, u64_to_user_ptr(cmd->handle),
+			sizeof(user_reg_setting))) {
 			CAM_ERR(CAM_SENSOR, "Copy data from user space failed\n");
+			rc = -EFAULT;
 			goto release_mutex;
 		}
 
 		CAM_DBG(CAM_SENSOR, "CAM_UPDATE_REG reg setting size = %d", user_reg_setting.size);
+		if (!user_reg_setting.size ||
+			user_reg_setting.size > CAM_SENSOR_MAX_USER_REG_SIZE ||
+			user_reg_setting.addr_type <=
+				CAMERA_SENSOR_I2C_TYPE_INVALID ||
+			user_reg_setting.addr_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+			user_reg_setting.data_type <=
+				CAMERA_SENSOR_I2C_TYPE_INVALID ||
+			user_reg_setting.data_type >= CAMERA_SENSOR_I2C_TYPE_MAX) {
+			CAM_ERR(CAM_SENSOR, "Invalid reg setting");
+			rc = -EINVAL;
+			goto release_mutex;
+		}
 		i2c_reg_setting = kzalloc(sizeof(struct cam_sensor_i2c_reg_array) *
 			user_reg_setting.size, GFP_KERNEL);
 		if (!i2c_reg_setting) {
@@ -1021,11 +1135,11 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 			goto release_mutex;
 		}
 
-		rc = copy_from_user(i2c_reg_setting, (void __user *)(user_reg_setting.reg_setting),
-			sizeof(struct cam_sensor_i2c_reg_array) * user_reg_setting.size);
-		if (rc < 0) {
+		if (copy_from_user(i2c_reg_setting, (void __user *)(user_reg_setting.reg_setting),
+			sizeof(struct cam_sensor_i2c_reg_array) * user_reg_setting.size)) {
 			CAM_ERR(CAM_SENSOR, "Copy i2c setting from user space failed\n");
 			kfree(i2c_reg_setting);
+			rc = -EFAULT;
 			goto release_mutex;
 		}
 		user_reg_setting.reg_setting = i2c_reg_setting;
@@ -1048,13 +1162,30 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 		int ret = 0;
 		int i = 0;
 
-		rc = copy_from_user(&user_reg_setting, (void __user *)(cmd->handle), sizeof(user_reg_setting));
-		if (rc < 0) {
+		rc = cam_sensor_validate_reg_access(s_ctrl);
+		if (rc < 0)
+			goto release_mutex;
+
+		if (copy_from_user(&user_reg_setting, u64_to_user_ptr(cmd->handle),
+			sizeof(user_reg_setting))) {
 			CAM_ERR(CAM_SENSOR, "Copy data from user space failed");
+			rc = -EFAULT;
 			goto release_mutex;
 		}
 
 		CAM_DBG(CAM_SENSOR, "CAM_READ_REG reg setting size = %d", user_reg_setting.size);
+		if (!user_reg_setting.size ||
+			user_reg_setting.size > CAM_SENSOR_MAX_USER_REG_SIZE ||
+			user_reg_setting.addr_type <=
+				CAMERA_SENSOR_I2C_TYPE_INVALID ||
+			user_reg_setting.addr_type >= CAMERA_SENSOR_I2C_TYPE_MAX ||
+			user_reg_setting.data_type <=
+				CAMERA_SENSOR_I2C_TYPE_INVALID ||
+			user_reg_setting.data_type >= CAMERA_SENSOR_I2C_TYPE_MAX) {
+			CAM_ERR(CAM_SENSOR, "Invalid reg setting");
+			rc = -EINVAL;
+			goto release_mutex;
+		}
 		i2c_reg_setting = kzalloc(sizeof(struct cam_sensor_i2c_reg_array) *
 			user_reg_setting.size, GFP_KERNEL);
 		if (!i2c_reg_setting) {
@@ -1063,11 +1194,11 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 			goto release_mutex;
 		}
 
-		rc = copy_from_user(i2c_reg_setting, (void __user *)(user_reg_setting.reg_setting),
-			sizeof(struct cam_sensor_i2c_reg_array) * user_reg_setting.size);
-		if (rc < 0) {
+		if (copy_from_user(i2c_reg_setting, (void __user *)(user_reg_setting.reg_setting),
+			sizeof(struct cam_sensor_i2c_reg_array) * user_reg_setting.size)) {
 			CAM_ERR(CAM_SENSOR, "Copy i2c setting from user space failed");
 			kfree(i2c_reg_setting);
+			rc = -EFAULT;
 			goto release_mutex;
 		}
 
@@ -1077,8 +1208,10 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				i2c_reg_setting[i].reg_addr,
 				&i2c_reg_setting[i].reg_data, user_reg_setting.addr_type,
 				user_reg_setting.data_type);
-			CAM_DBG(CAM_SENSOR, "CAM_READ_REG reg_addr=0x%x, reg_value=0x%x, sid = 0x%x",
-				i2c_reg_setting[i].reg_addr, i2c_reg_setting[i].reg_data, s_ctrl->io_master_info.cci_client->sid);
+			CAM_DBG(CAM_SENSOR,
+				"CAM_READ_REG reg_addr=0x%x, reg_value=0x%x",
+				i2c_reg_setting[i].reg_addr,
+				i2c_reg_setting[i].reg_data);
 		}
 
 		if (copy_to_user((void __user *)(user_reg_setting.reg_setting), i2c_reg_setting,
