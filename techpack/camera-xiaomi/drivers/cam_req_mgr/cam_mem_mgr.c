@@ -11,6 +11,7 @@
 #include <linux/ion_kernel.h>
 #include <linux/dma-buf.h>
 #include <linux/syscalls.h>
+#include <linux/delay.h>
 
 #include "cam_req_mgr_util.h"
 #include "cam_mem_mgr.h"
@@ -117,6 +118,41 @@ static int cam_mem_util_unmap_cpu_va(struct dma_buf *dmabuf,
 	return rc;
 }
 
+/*
+ * Frees kernel mappings of released buffers once their last kernel user has
+ * called cam_mem_put_cpu_buf(), then makes the slot available again.
+ */
+static void cam_mem_util_cpu_unmap_work(struct work_struct *work)
+{
+	int i;
+	unsigned long flags;
+	struct dma_buf *dmabuf;
+	uintptr_t kvaddr;
+
+	mutex_lock(&tbl.m_lock);
+	for (i = 1; i < CAM_MEM_BUFQ_MAX; i++) {
+		spin_lock_irqsave(&tbl.cpu_lock, flags);
+		if (!tbl.bufq[i].cpu_unmap_pending || tbl.bufq[i].cpu_refs) {
+			spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+			continue;
+		}
+		dmabuf = tbl.bufq[i].cpu_dma_buf;
+		kvaddr = tbl.bufq[i].cpu_kvaddr;
+		tbl.bufq[i].cpu_dma_buf = NULL;
+		tbl.bufq[i].cpu_kvaddr = 0;
+		tbl.bufq[i].cpu_unmap_pending = false;
+		spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+
+		CAM_DBG(CAM_MEM, "Deferred kernel unmap at idx=%d", i);
+		if (cam_mem_util_unmap_cpu_va(dmabuf, kvaddr))
+			CAM_ERR(CAM_MEM, "Failed, dmabuf=%pK, kmdvaddr=%pK",
+				dmabuf, (void *)kvaddr);
+		dma_buf_put(dmabuf);
+		clear_bit(i, tbl.bitmap);
+	}
+	mutex_unlock(&tbl.m_lock);
+}
+
 int cam_mem_mgr_init(void)
 {
 	int i;
@@ -139,6 +175,8 @@ int cam_mem_mgr_init(void)
 		tbl.bufq[i].buf_handle = -1;
 	}
 	mutex_init(&tbl.m_lock);
+	spin_lock_init(&tbl.cpu_lock);
+	INIT_WORK(&tbl.cpu_unmap_work, cam_mem_util_cpu_unmap_work);
 
 	atomic_set(&cam_mem_mgr_state, CAM_MEM_MGR_INITIALIZED);
 
@@ -228,12 +266,9 @@ EXPORT_SYMBOL(cam_mem_get_io_buf);
 
 int cam_mem_get_cpu_buf(int32_t buf_handle, uintptr_t *vaddr_ptr, size_t *len)
 {
-	int idx;
-
-	if (!atomic_read(&cam_mem_mgr_state)) {
-		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
-		return -EINVAL;
-	}
+	int idx, rc = 0;
+	unsigned long flags;
+	bool no_kmd_va = false;
 
 	if (!atomic_read(&cam_mem_mgr_state)) {
 		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
@@ -247,27 +282,83 @@ int cam_mem_get_cpu_buf(int32_t buf_handle, uintptr_t *vaddr_ptr, size_t *len)
 	if (idx >= CAM_MEM_BUFQ_MAX || idx <= 0)
 		return -EINVAL;
 
-	if (!tbl.bufq[idx].active)
-		return -EPERM;
-
-	if (buf_handle != tbl.bufq[idx].buf_handle)
-		return -EINVAL;
-
-	if (!(tbl.bufq[idx].flags & CAM_MEM_FLAG_KMD_ACCESS))
-		return -EINVAL;
-
-	if (tbl.bufq[idx].kmdvaddr) {
-		*vaddr_ptr = tbl.bufq[idx].kmdvaddr;
-		*len = tbl.bufq[idx].len;
-	} else {
-		CAM_ERR(CAM_MEM, "No KMD access was requested for 0x%x handle",
-			buf_handle);
-		return -EINVAL;
+	/*
+	 * Take a reference under cpu_lock so that a concurrent release cannot
+	 * unmap kmdvaddr until the caller drops it with cam_mem_put_cpu_buf().
+	 */
+	spin_lock_irqsave(&tbl.cpu_lock, flags);
+	if (!tbl.bufq[idx].active) {
+		rc = -EPERM;
+		goto end;
 	}
 
-	return 0;
+	if (buf_handle != tbl.bufq[idx].buf_handle ||
+		!(tbl.bufq[idx].flags & CAM_MEM_FLAG_KMD_ACCESS)) {
+		rc = -EINVAL;
+		goto end;
+	}
+
+	if (!tbl.bufq[idx].kmdvaddr || !tbl.bufq[idx].len) {
+		no_kmd_va = true;
+		rc = -EINVAL;
+		goto end;
+	}
+
+	tbl.bufq[idx].cpu_refs++;
+	tbl.bufq[idx].cpu_handle = buf_handle;
+	*vaddr_ptr = tbl.bufq[idx].kmdvaddr;
+	*len = tbl.bufq[idx].len;
+end:
+	spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+	if (no_kmd_va)
+		CAM_ERR(CAM_MEM, "No KMD access was requested for 0x%x handle",
+			buf_handle);
+
+	return rc;
 }
 EXPORT_SYMBOL(cam_mem_get_cpu_buf);
+
+void cam_mem_put_cpu_buf(int32_t buf_handle)
+{
+	int idx;
+	int32_t cpu_handle;
+	unsigned long flags;
+	bool unmap = false;
+
+	idx = CAM_MEM_MGR_GET_HDL_IDX(buf_handle);
+	if (idx >= CAM_MEM_BUFQ_MAX || idx <= 0) {
+		CAM_ERR(CAM_MEM, "Invalid handle 0x%x", buf_handle);
+		return;
+	}
+
+	spin_lock_irqsave(&tbl.cpu_lock, flags);
+	if (!tbl.bufq[idx].cpu_refs) {
+		spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+		CAM_ERR_RATE_LIMIT(CAM_MEM, "Unbalanced put for 0x%x handle",
+			buf_handle);
+		return;
+	}
+
+	/* Only a put with the handle the references were taken with counts */
+	cpu_handle = tbl.bufq[idx].cpu_handle;
+	if (buf_handle != cpu_handle) {
+		spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+		CAM_ERR_RATE_LIMIT(CAM_MEM,
+			"Put for 0x%x handle, references are held by 0x%x",
+			buf_handle, cpu_handle);
+		return;
+	}
+
+	tbl.bufq[idx].cpu_refs--;
+	if (!tbl.bufq[idx].cpu_refs && tbl.bufq[idx].cpu_unmap_pending)
+		unmap = true;
+	spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+
+	/* Callers may be atomic; the kernel unmap can sleep */
+	if (unmap)
+		schedule_work(&tbl.cpu_unmap_work);
+}
+EXPORT_SYMBOL(cam_mem_put_cpu_buf);
 
 int cam_mem_mgr_cache_ops(struct cam_mem_cache_ops_cmd *cmd)
 {
@@ -580,6 +671,7 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	size_t len;
 	uintptr_t kvaddr = 0;
 	size_t klen;
+	unsigned long flags;
 
 	if (!atomic_read(&cam_mem_mgr_state)) {
 		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
@@ -665,14 +757,16 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 		}
 	}
 
-	tbl.bufq[idx].kmdvaddr = kvaddr;
 	tbl.bufq[idx].vaddr = hw_vaddr;
 	tbl.bufq[idx].dma_buf = dmabuf;
-	tbl.bufq[idx].len = cmd->len;
 	tbl.bufq[idx].num_hdl = cmd->num_hdl;
 	memcpy(tbl.bufq[idx].hdls, cmd->mmu_hdls,
 		sizeof(int32_t) * cmd->num_hdl);
 	tbl.bufq[idx].is_imported = false;
+	spin_lock_irqsave(&tbl.cpu_lock, flags);
+	tbl.bufq[idx].len = cmd->len;
+	tbl.bufq[idx].kmdvaddr = kvaddr;
+	spin_unlock_irqrestore(&tbl.cpu_lock, flags);
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 
 	cmd->out.buf_handle = tbl.bufq[idx].buf_handle;
@@ -873,9 +967,48 @@ static void cam_mem_mgr_unmap_active_buf(int idx)
 static int cam_mem_mgr_cleanup_table(void)
 {
 	int i;
+	unsigned long flags;
+	struct dma_buf *dmabuf;
+	uintptr_t kvaddr, pending_kvaddr;
+	bool cpu_unmap_pending;
 
 	mutex_lock(&tbl.m_lock);
 	for (i = 1; i < CAM_MEM_BUFQ_MAX; i++) {
+		/*
+		 * Every kernel mapping is unmapped exactly once: here if no
+		 * kernel user holds it, otherwise by the deferred unmap after
+		 * the last cam_mem_put_cpu_buf(), which deinit waits for.
+		 */
+		cpu_unmap_pending = false;
+		dmabuf = NULL;
+		pending_kvaddr = 0;
+		spin_lock_irqsave(&tbl.cpu_lock, flags);
+		kvaddr = tbl.bufq[i].kmdvaddr;
+		tbl.bufq[i].kmdvaddr = 0;
+		if (tbl.bufq[i].cpu_refs) {
+			if (kvaddr && tbl.bufq[i].dma_buf &&
+				!tbl.bufq[i].cpu_unmap_pending) {
+				get_dma_buf(tbl.bufq[i].dma_buf);
+				tbl.bufq[i].cpu_dma_buf = tbl.bufq[i].dma_buf;
+				tbl.bufq[i].cpu_kvaddr = kvaddr;
+				tbl.bufq[i].cpu_unmap_pending = true;
+			}
+			kvaddr = 0;
+		} else if (tbl.bufq[i].cpu_unmap_pending) {
+			cpu_unmap_pending = true;
+			dmabuf = tbl.bufq[i].cpu_dma_buf;
+			pending_kvaddr = tbl.bufq[i].cpu_kvaddr;
+			tbl.bufq[i].cpu_unmap_pending = false;
+			tbl.bufq[i].cpu_dma_buf = NULL;
+			tbl.bufq[i].cpu_kvaddr = 0;
+		}
+		spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+
+		if (cpu_unmap_pending) {
+			cam_mem_util_unmap_cpu_va(dmabuf, pending_kvaddr);
+			dma_buf_put(dmabuf);
+		}
+
 		if (!tbl.bufq[i].active) {
 			CAM_DBG(CAM_MEM,
 				"Buffer inactive at idx=%d, continuing", i);
@@ -884,6 +1017,12 @@ static int cam_mem_mgr_cleanup_table(void)
 			CAM_DBG(CAM_MEM,
 			"Active buffer at idx=%d, possible leak needs unmapping",
 			i);
+			if (kvaddr && tbl.bufq[i].dma_buf &&
+				cam_mem_util_unmap_cpu_va(tbl.bufq[i].dma_buf,
+					kvaddr))
+				CAM_ERR(CAM_MEM,
+					"Failed, dmabuf=%pK, kmdvaddr=%pK",
+					tbl.bufq[i].dma_buf, (void *)kvaddr);
 			cam_mem_mgr_unmap_active_buf(i);
 		}
 
@@ -914,10 +1053,54 @@ static int cam_mem_mgr_cleanup_table(void)
 	return 0;
 }
 
+#define CAM_MEM_CPU_DRAIN_RETRIES  100
+#define CAM_MEM_CPU_DRAIN_SLEEP_MS 10
+
+/*
+ * Wait for kernel users that still held a mapping when the table was cleaned
+ * up; each holds it only for the duration of one access. Should one not
+ * return in time, leak its mapping instead of unmapping it under the user.
+ */
+static void cam_mem_mgr_drain_cpu_unmaps(void)
+{
+	int i, retries, leaked = 0;
+	unsigned long flags;
+	bool pending;
+
+	for (retries = 0; retries < CAM_MEM_CPU_DRAIN_RETRIES; retries++) {
+		flush_work(&tbl.cpu_unmap_work);
+		pending = false;
+		spin_lock_irqsave(&tbl.cpu_lock, flags);
+		for (i = 1; i < CAM_MEM_BUFQ_MAX && !pending; i++)
+			pending = tbl.bufq[i].cpu_unmap_pending;
+		spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+		if (!pending)
+			return;
+		msleep(CAM_MEM_CPU_DRAIN_SLEEP_MS);
+	}
+
+	spin_lock_irqsave(&tbl.cpu_lock, flags);
+	for (i = 1; i < CAM_MEM_BUFQ_MAX; i++) {
+		if (!tbl.bufq[i].cpu_unmap_pending)
+			continue;
+		tbl.bufq[i].cpu_unmap_pending = false;
+		tbl.bufq[i].cpu_dma_buf = NULL;
+		tbl.bufq[i].cpu_kvaddr = 0;
+		leaked++;
+	}
+	spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+
+	if (leaked)
+		CAM_ERR(CAM_MEM, "Leaking %d kernel mappings still in use",
+			leaked);
+}
+
 void cam_mem_mgr_deinit(void)
 {
 	atomic_set(&cam_mem_mgr_state, CAM_MEM_MGR_UNINITIALIZED);
 	cam_mem_mgr_cleanup_table();
+	cam_mem_mgr_drain_cpu_unmaps();
+	cancel_work_sync(&tbl.cpu_unmap_work);
 	mutex_lock(&tbl.m_lock);
 	bitmap_zero(tbl.bitmap, tbl.bits);
 	kfree(tbl.bitmap);
@@ -931,6 +1114,9 @@ static int cam_mem_util_unmap(int32_t idx,
 {
 	int rc = 0;
 	enum cam_smmu_region_id region = CAM_SMMU_REGION_SHARED;
+	unsigned long flags;
+	uintptr_t kvaddr;
+	bool cpu_unmap_deferred = false;
 
 	if (idx >= CAM_MEM_BUFQ_MAX || idx <= 0) {
 		CAM_ERR(CAM_MEM, "Incorrect index");
@@ -948,15 +1134,34 @@ static int cam_mem_util_unmap(int32_t idx,
 		return 0;
 	}
 
-	if (tbl.bufq[idx].flags & CAM_MEM_FLAG_KMD_ACCESS) {
-		if (tbl.bufq[idx].dma_buf && tbl.bufq[idx].kmdvaddr) {
+	/*
+	 * Stop new kernel lookups. If kernel users still hold the mapping,
+	 * keep it, a dma_buf reference and the slot until the last
+	 * cam_mem_put_cpu_buf(); everything else is released now.
+	 */
+	spin_lock_irqsave(&tbl.cpu_lock, flags);
+	kvaddr = tbl.bufq[idx].kmdvaddr;
+	tbl.bufq[idx].kmdvaddr = 0;
+	if (kvaddr && tbl.bufq[idx].dma_buf && tbl.bufq[idx].cpu_refs) {
+		get_dma_buf(tbl.bufq[idx].dma_buf);
+		tbl.bufq[idx].cpu_dma_buf = tbl.bufq[idx].dma_buf;
+		tbl.bufq[idx].cpu_kvaddr = kvaddr;
+		tbl.bufq[idx].cpu_unmap_pending = true;
+		cpu_unmap_deferred = true;
+	}
+	spin_unlock_irqrestore(&tbl.cpu_lock, flags);
+
+	if (cpu_unmap_deferred) {
+		CAM_DBG(CAM_MEM, "Kernel unmap deferred for idx=%d", idx);
+	} else if (tbl.bufq[idx].flags & CAM_MEM_FLAG_KMD_ACCESS) {
+		if (tbl.bufq[idx].dma_buf && kvaddr) {
 			rc = cam_mem_util_unmap_cpu_va(tbl.bufq[idx].dma_buf,
-				tbl.bufq[idx].kmdvaddr);
+				kvaddr);
 			if (rc)
 				CAM_ERR(CAM_MEM,
 					"Failed, dmabuf=%pK, kmdvaddr=%pK",
 					tbl.bufq[idx].dma_buf,
-					(void *) tbl.bufq[idx].kmdvaddr);
+					(void *) kvaddr);
 		}
 	}
 
@@ -1002,7 +1207,9 @@ static int cam_mem_util_unmap(int32_t idx,
 	tbl.bufq[idx].active = false;
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 	mutex_destroy(&tbl.bufq[idx].q_lock);
-	clear_bit(idx, tbl.bitmap);
+	/* A deferred kernel unmap frees the slot when it completes */
+	if (!cpu_unmap_deferred)
+		clear_bit(idx, tbl.bitmap);
 	mutex_unlock(&tbl.m_lock);
 
 	return rc;
@@ -1063,6 +1270,7 @@ int cam_mem_mgr_request_mem(struct cam_mem_mgr_request_desc *inp,
 	int32_t idx;
 	int32_t smmu_hdl = 0;
 	int32_t num_hdl = 0;
+	unsigned long flags;
 
 	enum cam_smmu_region_id region = CAM_SMMU_REGION_SHARED;
 
@@ -1155,15 +1363,17 @@ int cam_mem_mgr_request_mem(struct cam_mem_mgr_request_desc *inp,
 	tbl.bufq[idx].fd = -1;
 	tbl.bufq[idx].flags = inp->flags;
 	tbl.bufq[idx].buf_handle = mem_handle;
-	tbl.bufq[idx].kmdvaddr = kvaddr;
 
 	tbl.bufq[idx].vaddr = iova;
 
-	tbl.bufq[idx].len = inp->size;
 	tbl.bufq[idx].num_hdl = num_hdl;
 	memcpy(tbl.bufq[idx].hdls, &smmu_hdl,
 		sizeof(int32_t));
 	tbl.bufq[idx].is_imported = false;
+	spin_lock_irqsave(&tbl.cpu_lock, flags);
+	tbl.bufq[idx].len = inp->size;
+	tbl.bufq[idx].kmdvaddr = kvaddr;
+	spin_unlock_irqrestore(&tbl.cpu_lock, flags);
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 
 	out->kva = kvaddr;
