@@ -27,6 +27,8 @@
 #define FW_SUBSYS_MAX_NUM 28
 
 #define ISP_MAX_BUFFERSIZE (1024 * 4)
+/* upper bound for an image staged through the fwsize/fwimage sysfs nodes */
+#define FW_SYSFS_MAX_SIZE (1024 * 1024)
 
 #define HW_REG_CPU_CTRL 0x2180
 #define HW_REG_DSP_MCU_POWER 0x2010
@@ -194,7 +196,7 @@ static int goodix_parse_firmware(struct firmware_data *fw_data)
 
 	/* copy firmware head info */
 	firmware = fw_data->firmware;
-	if (firmware->size < FW_SUBSYS_INFO_OFFSET) {
+	if (firmware->size < FW_HEADER_SIZE) {
 		ts_err("Invalid firmware size:%zu", firmware->size);
 		r = -EINVAL;
 		goto err_size;
@@ -242,8 +244,10 @@ static int goodix_parse_firmware(struct firmware_data *fw_data)
 		fw_info->subsys[i].flash_addr = be16_to_cpup(
 			(__be16 *)&firmware->data[info_offset + 5]);
 
-		if (fw_offset > firmware->size) {
+		if (fw_offset > firmware->size ||
+		    fw_info->subsys[i].size > firmware->size - fw_offset) {
 			ts_err("Sybsys offset exceed Firmware size");
+			r = -EINVAL;
 			goto err_size;
 		}
 
@@ -1178,6 +1182,7 @@ out:
 	return r;
 }
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
 /*
  * goodix_sysfs_update_en_store: start fw update manually
  * @buf: '1'[001] update in blocking mode with fwdata from sysfs
@@ -1225,6 +1230,7 @@ static ssize_t goodix_sysfs_update_en_store(struct goodix_ext_module *module,
 	ts_err("failed start fw update work");
 	return -EINVAL;
 }
+#endif /* CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS */
 
 static ssize_t
 goodix_sysfs_update_progress_show(struct goodix_ext_module *module, char *buf)
@@ -1288,15 +1294,21 @@ goodix_sysfs_update_fwversion_show(struct goodix_ext_module *module, char *buf)
 	return 0;
 }
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
 static ssize_t goodix_sysfs_fwsize_show(struct goodix_ext_module *module,
 					char *buf)
 {
 	struct fw_update_ctrl *fw_ctrl = module->priv_data;
 	int r = -EINVAL;
 
-	if (fw_ctrl && fw_ctrl->fw_data.firmware)
+	if (!fw_ctrl)
+		return r;
+
+	mutex_lock(&fw_ctrl->mutex);
+	if (fw_ctrl->fw_data.firmware)
 		r = snprintf(buf, PAGE_SIZE, "%zu\n",
 			     fw_ctrl->fw_data.firmware->size);
+	mutex_unlock(&fw_ctrl->mutex);
 	return r;
 }
 
@@ -1311,22 +1323,33 @@ static ssize_t goodix_sysfs_fwsize_store(struct goodix_ext_module *module,
 	if (!fw_ctrl)
 		return -EINVAL;
 
-	if (sscanf(buf, "%zu", &size) < 0 || !size) {
+	if (sscanf(buf, "%zu", &size) != 1 || !size) {
 		ts_err("Failed to get fwsize");
 		return -EFAULT;
 	}
 
+	if (size > FW_SYSFS_MAX_SIZE) {
+		ts_err("Invalid fwsize:%zu, max:%d", size, FW_SYSFS_MAX_SIZE);
+		return -EFBIG;
+	}
+
 	/* use vmalloc to alloc huge memory */
-	fw = vmalloc(sizeof(*fw) + size);
+	fw = vzalloc(sizeof(*fw) + size);
 	if (fw == NULL) {
 		ts_err("Failed to alloc memory,size:%zu", size + sizeof(*fw));
 		return -ENOMEM;
 	}
-	mutex_lock(&fw_ctrl->mutex);
-	memset(fw, 0x00, sizeof(*fw) + size);
 	data = (u8 **)&fw->data;
 	*data = (u8 *)fw + sizeof(struct firmware);
 	fw->size = size;
+
+	mutex_lock(&fw_ctrl->mutex);
+	/*
+	 * Outside the update thread (which runs under this mutex and frees
+	 * or clears what it used) a staged firmware can only be a previous
+	 * buffer from this node.
+	 */
+	vfree(fw_ctrl->fw_data.firmware);
 	fw_ctrl->fw_data.firmware = fw;
 	fw_ctrl->mode = UPDATE_MODE_SRC_SYSFS;
 	mutex_unlock(&fw_ctrl->mutex);
@@ -1340,26 +1363,34 @@ static ssize_t goodix_sysfs_fwimage_store(struct file *file,
 {
 	struct fw_update_ctrl *fw_ctrl;
 	struct firmware_data *fw_data;
+	ssize_t ret = count;
 
 	fw_ctrl = container_of(attr, struct fw_update_ctrl, attr_fwimage);
 	fw_data = &fw_ctrl->fw_data;
 
+	mutex_lock(&fw_ctrl->mutex);
 	if (!fw_data->firmware) {
 		ts_err("Need set fw image size first");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	if (fw_data->firmware->size == 0) {
 		ts_err("Invalid firmware size");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
-	if (pos + count > fw_data->firmware->size)
-		return -EFAULT;
-	mutex_lock(&fw_ctrl->mutex);
+	if (pos < 0 || pos > fw_data->firmware->size ||
+	    count > fw_data->firmware->size - pos) {
+		ret = -EFAULT;
+		goto out;
+	}
+
 	memcpy((u8 *)&fw_data->firmware->data[pos], buf, count);
+out:
 	mutex_unlock(&fw_ctrl->mutex);
-	return count;
+	return ret;
 }
 
 /* this interface has ben deprecated */
@@ -1368,24 +1399,29 @@ static ssize_t goodix_sysfs_force_update_store(struct goodix_ext_module *module,
 {
 	return count;
 }
+#endif /* CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS */
 
 static struct goodix_ext_attribute goodix_fwu_attrs[] = {
-	__EXTMOD_ATTR(update_en, S_IWUGO, NULL, goodix_sysfs_update_en_store),
 	__EXTMOD_ATTR(progress, S_IRUGO, goodix_sysfs_update_progress_show,
 		      NULL),
 	__EXTMOD_ATTR(result, S_IRUGO, goodix_sysfs_update_result_show, NULL),
 	__EXTMOD_ATTR(fwversion, S_IRUGO, goodix_sysfs_update_fwversion_show,
 		      NULL),
-	__EXTMOD_ATTR(fwsize, S_IRUGO | S_IWUGO, goodix_sysfs_fwsize_show,
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
+	__EXTMOD_ATTR(update_en, 0200, NULL, goodix_sysfs_update_en_store),
+	__EXTMOD_ATTR(fwsize, 0644, goodix_sysfs_fwsize_show,
 		      goodix_sysfs_fwsize_store),
-	__EXTMOD_ATTR(force_update, S_IWUGO, NULL,
+	__EXTMOD_ATTR(force_update, 0200, NULL,
 		      goodix_sysfs_force_update_store),
+#endif
 };
 
 static int goodix_fw_sysfs_init(struct goodix_ts_core *core_data,
 				struct goodix_ext_module *module)
 {
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
 	struct fw_update_ctrl *fw_ctrl = module->priv_data;
+#endif
 	struct kobj_type *ktype;
 	int ret = 0, i;
 
@@ -1412,11 +1448,13 @@ static int goodix_fw_sysfs_init(struct goodix_ts_core *core_data,
 		goto exit_sysfs_init;
 	}
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
 	fw_ctrl->attr_fwimage.attr.name = "fwimage";
-	fw_ctrl->attr_fwimage.attr.mode = S_IRUGO | S_IWUGO;
+	fw_ctrl->attr_fwimage.attr.mode = 0200;
 	fw_ctrl->attr_fwimage.size = 0;
 	fw_ctrl->attr_fwimage.write = goodix_sysfs_fwimage_store;
 	ret = sysfs_create_bin_file(&module->kobj, &fw_ctrl->attr_fwimage);
+#endif
 
 exit_sysfs_init:
 	return ret;
@@ -1424,10 +1462,14 @@ exit_sysfs_init:
 
 static void goodix_fw_sysfs_remove(struct goodix_ext_module *module)
 {
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
 	struct fw_update_ctrl *fw_ctrl = module->priv_data;
+#endif
 	int i;
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS
 	sysfs_remove_bin_file(&module->kobj, &fw_ctrl->attr_fwimage);
+#endif
 
 	for (i = 0; i < ARRAY_SIZE(goodix_fwu_attrs); i++)
 		sysfs_remove_file(&module->kobj, &goodix_fwu_attrs[i].attr);
@@ -1440,6 +1482,12 @@ int goodix_do_fw_update(int mode)
 	struct task_struct *fwu_thrd;
 	struct fw_update_ctrl *fwu_ctrl = &goodix_fw_update_ctrl;
 	int ret;
+
+	if (!IS_ENABLED(CONFIG_TOUCHSCREEN_GOODIX_GTX8_UPDATE_SYSFS) &&
+	    (mode & UPDATE_MODE_SRC_SYSFS)) {
+		ts_err("sysfs firmware updates are disabled");
+		return -EOPNOTSUPP;
+	}
 
 	if (!fwu_ctrl->initialized) {
 		ts_err("waiting for fw mode init complete!");
