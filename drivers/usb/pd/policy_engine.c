@@ -225,6 +225,17 @@ static void *usbpd_ipc_log;
 
 /* Timeouts (in ms) */
 #define ERROR_RECOVERY_TIME	25
+
+/*
+ * An unpowered USB-C host can present Rd, drop out as soon as it gets VBUS and
+ * attach again right away. Stop offering power after some short attachments.
+ */
+#define SRC_STABLE_TIME		2000
+#define SRC_FAIL_WINDOW		10000
+#define SRC_FAIL_MAX		5
+#define SRC_FAIL_MAX_RETRY	2
+#define SRC_BACKOFF_MIN_SECS	15
+#define SRC_BACKOFF_MAX_SECS	120
 #define SENDER_RESPONSE_TIME	26
 #define SINK_WAIT_CAP_TIME	500
 #define PS_TRANSITION_TIME	450
@@ -448,6 +459,14 @@ struct usbpd {
 	enum power_supply_typec_mode typec_mode;
 	enum power_supply_typec_power_role forced_pr;
 	bool			vbus_present;
+
+	bool			src_attached;
+	bool			snk_only;
+	int			src_fail_count;
+	unsigned int		src_backoff_secs;
+	ktime_t			src_attach_time;
+	ktime_t			src_fail_time;
+	struct delayed_work	drp_restore_work;
 
 	enum pd_spec_rev	spec_rev;
 	enum data_role		current_dr;
@@ -3928,6 +3947,64 @@ static const struct usbpd_state_handler state_handlers[] = {
 	[PE_VCS_WAIT_FOR_VCONN] = {NULL, handle_state_vcs_wait_for_vconn},
 };
 
+static void usbpd_drp_restore_workfunc(struct work_struct *w)
+{
+	struct usbpd *pd = container_of(w, struct usbpd, drp_restore_work.work);
+	union power_supply_propval val = {0};
+
+	if (!pd->snk_only)
+		return;
+
+	pd->snk_only = false;
+	if (pd->current_pr != PR_NONE)
+		return;
+
+	val.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
+	power_supply_set_property(pd->usb_psy,
+			POWER_SUPPLY_PROP_TYPEC_POWER_ROLE, &val);
+}
+
+/* Role to wait in for the next attachment, runs on the ordered pd->wq */
+static int usbpd_unattached_role(struct usbpd *pd)
+{
+	ktime_t now = ktime_get_boottime();
+	unsigned long flags;
+
+	if (!pd->src_attached)
+		return pd->snk_only ? POWER_SUPPLY_TYPEC_PR_SINK :
+				POWER_SUPPLY_TYPEC_PR_DUAL;
+
+	pd->src_attached = false;
+	if (ktime_ms_delta(now, pd->src_attach_time) >= SRC_STABLE_TIME) {
+		pd->src_fail_count = 0;
+		pd->src_backoff_secs = 0;
+		return POWER_SUPPLY_TYPEC_PR_DUAL;
+	}
+
+	if (ktime_ms_delta(now, pd->src_fail_time) > SRC_FAIL_WINDOW)
+		pd->src_fail_count = 0;
+	pd->src_fail_time = now;
+
+	if (++pd->src_fail_count <
+	    (pd->src_backoff_secs ? SRC_FAIL_MAX_RETRY : SRC_FAIL_MAX))
+		return POWER_SUPPLY_TYPEC_PR_DUAL;
+
+	pd->src_fail_count = 0;
+	pd->src_backoff_secs = clamp_t(unsigned int, pd->src_backoff_secs * 2,
+			SRC_BACKOFF_MIN_SECS, SRC_BACKOFF_MAX_SECS);
+	pd->snk_only = true;
+	usbpd_info(&pd->dev, "Partner keeps dropping VBUS, sink only for %us\n",
+			pd->src_backoff_secs);
+
+	spin_lock_irqsave(&pd->queue_lock, flags);
+	if (!pd->stopping)
+		mod_delayed_work(pd->wq, &pd->drp_restore_work,
+				pd->src_backoff_secs * HZ);
+	spin_unlock_irqrestore(&pd->queue_lock, flags);
+
+	return POWER_SUPPLY_TYPEC_PR_SINK;
+}
+
 static void handle_disconnect(struct usbpd *pd)
 {
 	union power_supply_propval val = {0};
@@ -4022,8 +4099,8 @@ static void handle_disconnect(struct usbpd *pd)
 	if (pd->forced_pr != POWER_SUPPLY_TYPEC_PR_NONE)
 		val.intval = pd->forced_pr;
 	else
-		/* Set CC back to DRP toggle */
-		val.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
+		/* Set CC back to DRP toggle, unless sourcing keeps failing */
+		val.intval = usbpd_unattached_role(pd);
 
 	power_supply_set_property(pd->usb_psy,
 			POWER_SUPPLY_PROP_TYPEC_POWER_ROLE, &val);
@@ -4262,6 +4339,12 @@ static int usbpd_process_typec_mode(struct usbpd *pd,
 
 		pd->current_pr = PR_SINK;
 
+		/* real power arrived, the port may source again afterwards */
+		pd->src_attached = false;
+		pd->snk_only = false;
+		pd->src_fail_count = 0;
+		pd->src_backoff_secs = 0;
+
 		eval.intval = typec_mode > POWER_SUPPLY_TYPEC_SOURCE_DEFAULT ?
 				1 : 0;
 		extcon_set_property(pd->extcon, EXTCON_USB,
@@ -4279,6 +4362,8 @@ static int usbpd_process_typec_mode(struct usbpd *pd,
 			return 0;
 
 		pd->current_pr = PR_SRC;
+		pd->src_attached = true;
+		pd->src_attach_time = ktime_get_boottime();
 		break;
 
 	case POWER_SUPPLY_TYPEC_SINK_DEBUG_ACCESSORY:
@@ -6230,6 +6315,7 @@ struct usbpd *usbpd_create(struct device *parent)
 	INIT_WORK(&pd->start_periph_work, start_usb_peripheral_work);
 	INIT_WORK(&pd->pdo_work, usbpd_pdo_workfunc);
 	INIT_DELAYED_WORK(&pd->src_check_work, source_check_workfunc);
+	INIT_DELAYED_WORK(&pd->drp_restore_work, usbpd_drp_restore_workfunc);
 	INIT_DELAYED_WORK(&pd->fixed_pdo_work, usbpd_fixed_pdo_workfunc);
 	INIT_DELAYED_WORK(&pd->pps_monitor_work, usbpd_pps_monitor_workfunc);
 	INIT_WORK(&pd->disable_active_work, usbpd_disable_active_work);
@@ -6459,6 +6545,7 @@ void usbpd_destroy(struct usbpd *pd)
 	hrtimer_cancel(&pd->timer);
 	cancel_work_sync(&pd->pdo_work);
 	cancel_delayed_work_sync(&pd->src_check_work);
+	cancel_delayed_work_sync(&pd->drp_restore_work);
 	cancel_delayed_work_sync(&pd->fixed_pdo_work);
 	cancel_delayed_work_sync(&pd->pps_monitor_work);
 	destroy_workqueue(pd->wq);
