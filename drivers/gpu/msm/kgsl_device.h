@@ -492,6 +492,10 @@ struct kgsl_process_private {
 	 */
 	atomic_t cmd_count;
 	/**
+	 * @work_period: GPU time counter shared by the processes of this uid
+	 */
+	struct kgsl_work_period *work_period;
+	/**
 	 * @private_mutex: Mutex lock to protect kgsl_process_private
 	 */
 	struct mutex private_mutex;
