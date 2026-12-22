@@ -10,6 +10,7 @@
 #include "adreno_trace.h"
 #include "kgsl_gmu_core.h"
 #include "kgsl_timeline.h"
+#include "kgsl_work_period.h"
 
 #define DRAWQUEUE_NEXT(_i, _s) (((_i) + 1) % (_s))
 
@@ -2336,6 +2337,12 @@ static void _print_recovery(struct kgsl_device *device,
 		cmdobj->fault_recovery);
 }
 
+/* The profile entries hold values of the 19.2 MHz always-on counter */
+static u64 adreno_ticks_to_ns(u64 ticks)
+{
+	return div_u64(ticks * 10000, 192);
+}
+
 static void cmdobj_profile_ticks(struct adreno_device *adreno_dev,
 	struct kgsl_drawobj_cmd *cmdobj, uint64_t *start, uint64_t *retire)
 {
@@ -2364,8 +2371,16 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 		_print_recovery(KGSL_DEVICE(adreno_dev), cmdobj);
 	}
 
-	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv))
+	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv)) {
 		cmdobj_profile_ticks(adreno_dev, cmdobj, &start, &end);
+
+		/* Protected work must not show up in the statistics */
+		if (!cmdobj->fault_recovery && start && end > start &&
+			!(drawobj->context->flags & KGSL_CONTEXT_SECURE))
+			kgsl_work_period_update(
+				drawobj->context->proc_priv->work_period,
+				adreno_ticks_to_ns(end - start));
+	}
 
 	/*
 	 * For A3xx we still get the rptr from the CP_RB_RPTR instead of
