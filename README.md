@@ -10,6 +10,7 @@ The Linux 4.19 kernel of our Android 17 sources for the POCO F3, Redmi K40 and M
 | --- | --- |
 | Heat | The screen can dim and leave high brightness mode when the phone is hot. Each of these has its own switch in the driver. |
 | Vibration | Xiaomi's own AW8697 driver for this phone, with checks for bad input and failed writes. |
+| USB | Android's webcam mode can read the video formats. The phone stops offering power again and again to a computer that is switched off. |
 | Graphics | The GPU driver reports GPU time per app and total GPU memory to Android. |
 | VPN and memory | WireGuard is built in. Compressed memory (ZRAM) uses LZ4 by default, and the LZ4 and Zstandard code is newer. |
 
