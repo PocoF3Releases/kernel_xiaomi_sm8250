@@ -253,6 +253,7 @@ uvc_v4l2_enum_frameintervals(struct file *file, void *fh,
 {
 	const struct uvc_frame_mjpeg *frame;
 	const u8 *intervals;
+	u32 interval, fps;
 
 	if (!fival->width)
 		return -EINVAL;
@@ -264,10 +265,23 @@ uvc_v4l2_enum_frameintervals(struct file *file, void *fh,
 
 	/* The intervals follow the fixed part, in units of 100 ns */
 	intervals = (const u8 *)frame + UVC_DT_FRAME_MJPEG_SIZE(0);
+	interval = get_unaligned_le32(intervals + 4 * fival->index);
+	if (!interval)
+		return -EINVAL;
+
+	/*
+	 * Android converts the fraction back to 100 ns with 32 bits, which only
+	 * works for a small numerator. Use 1/fps if that gives the same value.
+	 */
 	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-	fival->discrete.numerator =
-		get_unaligned_le32(intervals + 4 * fival->index);
-	fival->discrete.denominator = 10000000;
+	fps = DIV_ROUND_CLOSEST(10000000U, interval);
+	if (fps && 10000000U / fps == interval) {
+		fival->discrete.numerator = 1;
+		fival->discrete.denominator = fps;
+	} else {
+		fival->discrete.numerator = interval;
+		fival->discrete.denominator = 10000000;
+	}
 
 	return 0;
 }
