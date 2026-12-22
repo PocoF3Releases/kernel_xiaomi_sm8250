@@ -11,9 +11,12 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/usb/g_uvc.h>
+#include <linux/usb/video.h>
 #include <linux/videodev2.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+
+#include <asm/unaligned.h>
 
 #include <media/v4l2-dev.h>
 #include <media/v4l2-event.h>
@@ -136,6 +139,135 @@ uvc_v4l2_set_format(struct file *file, void *fh, struct v4l2_format *fmt)
 	fmt->fmt.pix.sizeimage = imagesize;
 	fmt->fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
 	fmt->fmt.pix.priv = 0;
+
+	return 0;
+}
+
+/*
+ * The formats that the host can choose from are only known as the descriptors
+ * built from configfs. They are the same for every speed.
+ */
+static const struct uvc_descriptor_header * const *
+uvc_v4l2_descriptors(struct file *file)
+{
+	struct uvc_device *uvc = video_get_drvdata(video_devdata(file));
+
+	if (uvc->desc.hs_streaming)
+		return uvc->desc.hs_streaming;
+	if (uvc->desc.ss_streaming)
+		return uvc->desc.ss_streaming;
+	return uvc->desc.fs_streaming;
+}
+
+static u32 uvc_v4l2_format_fcc(const struct uvc_descriptor_header *desc)
+{
+	switch (desc->bDescriptorSubType) {
+	case UVC_VS_FORMAT_UNCOMPRESSED:
+		return V4L2_PIX_FMT_YUYV;
+	case UVC_VS_FORMAT_MJPEG:
+		return V4L2_PIX_FMT_MJPEG;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Find the frame number @index of the format @fcc, or its first frame with the
+ * size @width x @height if @width is set. The descriptors of uncompressed and
+ * MJPEG frames have the same layout.
+ */
+static const struct uvc_frame_mjpeg *
+uvc_v4l2_find_frame(struct file *file, u32 fcc, u32 index, u32 width,
+		    u32 height)
+{
+	const struct uvc_descriptor_header * const *desc =
+		uvc_v4l2_descriptors(file);
+	bool in_format = false;
+
+	for (; desc && *desc; desc++) {
+		const struct uvc_frame_mjpeg *frame = (const void *)*desc;
+		u32 format = uvc_v4l2_format_fcc(*desc);
+
+		if (format) {
+			in_format = format == fcc;
+			continue;
+		}
+
+		if (!in_format ||
+		    ((*desc)->bDescriptorSubType != UVC_VS_FRAME_UNCOMPRESSED &&
+		     (*desc)->bDescriptorSubType != UVC_VS_FRAME_MJPEG))
+			continue;
+
+		if (width) {
+			if (get_unaligned_le16(&frame->wWidth) == width &&
+			    get_unaligned_le16(&frame->wHeight) == height)
+				return frame;
+		} else if (!index--) {
+			return frame;
+		}
+	}
+
+	return NULL;
+}
+
+static int
+uvc_v4l2_enum_format(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	const struct uvc_descriptor_header * const *desc =
+		uvc_v4l2_descriptors(file);
+	u32 index = f->index;
+
+	for (; desc && *desc; desc++) {
+		u32 fcc = uvc_v4l2_format_fcc(*desc);
+
+		if (fcc && !index--) {
+			f->pixelformat = fcc;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
+static int
+uvc_v4l2_enum_framesizes(struct file *file, void *fh,
+			 struct v4l2_frmsizeenum *fsize)
+{
+	const struct uvc_frame_mjpeg *frame =
+		uvc_v4l2_find_frame(file, fsize->pixel_format, fsize->index,
+				    0, 0);
+
+	if (!frame)
+		return -EINVAL;
+
+	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fsize->discrete.width = get_unaligned_le16(&frame->wWidth);
+	fsize->discrete.height = get_unaligned_le16(&frame->wHeight);
+
+	return 0;
+}
+
+static int
+uvc_v4l2_enum_frameintervals(struct file *file, void *fh,
+			     struct v4l2_frmivalenum *fival)
+{
+	const struct uvc_frame_mjpeg *frame;
+	const u8 *intervals;
+
+	if (!fival->width)
+		return -EINVAL;
+
+	frame = uvc_v4l2_find_frame(file, fival->pixel_format, 0,
+				    fival->width, fival->height);
+	if (!frame || fival->index >= frame->bFrameIntervalType)
+		return -EINVAL;
+
+	/* The intervals follow the fixed part, in units of 100 ns */
+	intervals = (const u8 *)frame + UVC_DT_FRAME_MJPEG_SIZE(0);
+	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	fival->discrete.numerator =
+		get_unaligned_le32(intervals + 4 * fival->index);
+	fival->discrete.denominator = 10000000;
 
 	return 0;
 }
@@ -271,6 +403,9 @@ const struct v4l2_ioctl_ops uvc_v4l2_ioctl_ops = {
 	.vidioc_querycap = uvc_v4l2_querycap,
 	.vidioc_g_fmt_vid_out = uvc_v4l2_get_format,
 	.vidioc_s_fmt_vid_out = uvc_v4l2_set_format,
+	.vidioc_enum_fmt_vid_out = uvc_v4l2_enum_format,
+	.vidioc_enum_framesizes = uvc_v4l2_enum_framesizes,
+	.vidioc_enum_frameintervals = uvc_v4l2_enum_frameintervals,
 	.vidioc_reqbufs = uvc_v4l2_reqbufs,
 	.vidioc_querybuf = uvc_v4l2_querybuf,
 	.vidioc_qbuf = uvc_v4l2_qbuf,
