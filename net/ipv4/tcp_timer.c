@@ -305,8 +305,18 @@ void tcp_delack_timer_handler(struct sock *sk)
 
 	sk_mem_reclaim_partial(sk);
 
-	if (((1 << sk->sk_state) & (TCPF_CLOSE | TCPF_LISTEN)) ||
-	    !(icsk->icsk_ack.pending & ICSK_ACK_TIMER))
+	if ((1 << sk->sk_state) & (TCPF_CLOSE | TCPF_LISTEN))
+		goto out;
+
+	/* compressed_ack_timer expired while the socket was in use */
+	if (tcp_sk(sk)->compressed_ack > TCP_FASTRETRANS_THRESH &&
+	    !hrtimer_is_queued(&tcp_sk(sk)->compressed_ack_timer)) {
+		tcp_mstamp_refresh(tcp_sk(sk));
+		tcp_send_ack(sk);
+		goto out;
+	}
+
+	if (!(icsk->icsk_ack.pending & ICSK_ACK_TIMER))
 		goto out;
 
 	if (time_after(icsk->icsk_ack.timeout, jiffies)) {
