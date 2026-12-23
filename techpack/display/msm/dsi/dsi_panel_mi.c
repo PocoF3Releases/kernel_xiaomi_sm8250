@@ -43,9 +43,10 @@ static void panelon_dimming_enable_delayed_work(struct work_struct *work)
 				struct dsi_panel_mi_cfg, dimming_enable_delayed_work.work);
 	struct dsi_panel *dsi_panel = mi_cfg->dsi_panel;
 
-	if (dsi_panel && !mi_cfg->hbm_enabled)
+	if (dsi_panel && !mi_cfg->hbm_enabled) {
 		dsi_panel_set_disp_param(dsi_panel, DISPPARAM_DIMMING);
-        else {
+	} else if (!dsi_panel || !dsi_panel_has_hbm_range(dsi_panel)) {
+		/* With an HBM range, leaving the mode turns dimming on. */
 		DSI_INFO("hbm_enabled(%d), delay of dimming on\n", mi_cfg->hbm_enabled);
 		schedule_delayed_work(&mi_cfg->dimming_enable_delayed_work,
 			msecs_to_jiffies(mi_cfg->panel_on_dimming_delay));
@@ -780,6 +781,9 @@ skip_dimlayer_parse:
 
 	mi_cfg->hbm_enabled = false;
 	mi_cfg->thermal_hbm_disabled = false;
+	panel->auto_hbm = true;
+	panel->thermal_dimming = true;
+	panel->thermal_hbm_limit = true;
 	mi_cfg->fod_hbm_enabled = false;
 	mi_cfg->fod_hbm_layer_enabled = false;
 	mi_cfg->doze_brightness_state = DOZE_TO_NORMAL;

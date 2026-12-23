@@ -8,6 +8,7 @@ The Linux 4.19 kernel of our Android 17 sources for the POCO F3, Redmi K40 and M
 
 | Area | Change |
 | --- | --- |
+| Brightness | The screen uses Xiaomi's brightness range. Its upper half is high brightness mode, so automatic brightness can use it in sunlight. |
 | Anti-flicker | DC dimming follows the brightness slider, works together with night light, and keeps dark shades and colors. |
 | Heat | The screen can dim and leave high brightness mode when the phone is hot. Each of these has its own switch in the driver. |
 | Wi-Fi | Downloads send fewer small replies (TCP ACKs) that compete with the data. This helps most when packets arrive out of order. `net.ipv4.tcp_ack_spacing_us` sets the spacing, `0` turns it off. |

@@ -200,6 +200,35 @@ void dsi_rect_intersect(const struct dsi_rect *r1,
 	}
 }
 
+/* Enter or leave high brightness mode before its brightness level is sent. */
+static int dsi_display_update_hbm(struct dsi_display *display, u32 bl_lvl)
+{
+	struct dsi_panel *panel = display->panel;
+	bool hbm = panel->hbm_request;
+	int rc, clk_rc;
+
+	if (!dsi_panel_has_hbm_range(panel) ||
+	    panel->mi_cfg.hbm_enabled == hbm ||
+	    panel->power_mode == SDE_MODE_DPMS_LP1 ||
+	    panel->power_mode == SDE_MODE_DPMS_LP2)
+		return 0;
+
+	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+			DSI_CORE_CLK, DSI_CLK_ON);
+	if (rc)
+		return rc;
+
+	/* The command that leaves the mode sets the brightness, too. */
+	if (!hbm)
+		panel->mi_cfg.last_bl_level = bl_lvl;
+	rc = dsi_panel_set_disp_param(panel, hbm ? DISPPARAM_HBM_ON :
+			DISPPARAM_HBM_OFF);
+
+	clk_rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+			DSI_CORE_CLK, DSI_CLK_OFF);
+	return rc ? rc : clk_rc;
+}
+
 int dsi_display_set_backlight(struct drm_connector *connector,
 		void *display, u32 bl_lvl)
 {
@@ -213,6 +242,11 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		return -EINVAL;
 
 	panel = dsi_display->panel;
+
+	if (dsi_panel_initialized(panel) &&
+	    dsi_display_update_hbm(dsi_display, bl_lvl))
+		DSI_ERR("[%s] failed to switch high brightness mode\n",
+			dsi_display->name);
 
 	mutex_lock(&panel->panel_lock);
 	if (!dsi_panel_initialized(panel)) {
@@ -5101,6 +5135,12 @@ static ssize_t sysfs_hbm_write(struct device *dev,
 	if (!dsi_panel_initialized(display->panel))
 		goto unlock;
 
+	if (dsi_panel_has_hbm_range(display->panel)) {
+		mutex_unlock(&display->display_lock);
+		sde_connector_refresh_brightness(display->drm_conn);
+		return count;
+	}
+
 	ret = dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_ON);
 	if (ret)
@@ -5129,7 +5169,7 @@ static ssize_t thermal_hbm_disabled_show(struct device *dev,
 		return -ENODEV;
 
 	return scnprintf(buf, PAGE_SIZE, "%d\n",
-			READ_ONCE(display->panel->mi_cfg.thermal_hbm_disabled));
+			READ_ONCE(display->panel->thermal_hbm_request));
 }
 
 static ssize_t thermal_hbm_disabled_store(struct device *dev,
@@ -5152,11 +5192,19 @@ static ssize_t thermal_hbm_disabled_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&display->display_lock);
+	display->panel->thermal_hbm_request = disabled;
+	disabled = disabled && display->panel->thermal_hbm_limit;
 	ret = dsi_panel_set_disp_param(display->panel, disabled ?
 			DISPPARAM_SET_THERMAL_HBM_DISABLE :
 			DISPPARAM_CLEAR_THERMAL_HBM_DISABLE);
 	if (ret || !dsi_panel_initialized(display->panel))
 		goto unlock;
+
+	if (dsi_panel_has_hbm_range(display->panel)) {
+		mutex_unlock(&display->display_lock);
+		sde_connector_refresh_brightness(display->drm_conn);
+		return count;
+	}
 
 	ret = dsi_display_clk_ctrl(display->dsi_clk_handle,
 				   DSI_CORE_CLK, DSI_CLK_ON);
@@ -5186,6 +5234,71 @@ unlock:
 }
 
 static DEVICE_ATTR_RW(thermal_hbm_disabled);
+
+/*
+ * What the user allows the brightness range to do. Only panels with a high
+ * brightness mode range use these:
+ *
+ * auto_hbm: enter high brightness mode if the brightness asks for it
+ * thermal_dimming: apply the brightness limit of the thermal daemon
+ * thermal_hbm_limit: let the thermal daemon turn off high brightness mode
+ */
+#define DSI_DISPLAY_CHOICE_ATTR(_name)					\
+static ssize_t _name##_show(struct device *dev,				\
+		struct device_attribute *attr, char *buf)		\
+{									\
+	struct dsi_display *display = dev_get_drvdata(dev);		\
+									\
+	if (!display || !display->panel)				\
+		return -ENODEV;						\
+	return scnprintf(buf, PAGE_SIZE, "%d\n",			\
+			display->panel->_name);				\
+}									\
+static ssize_t _name##_store(struct device *dev,			\
+		struct device_attribute *attr, const char *buf,		\
+		size_t count)						\
+{									\
+	struct dsi_display *display = dev_get_drvdata(dev);		\
+									\
+	if (!display || !display->panel)				\
+		return -ENODEV;						\
+	return dsi_display_store_choice(display,			\
+			&display->panel->_name, buf, count);		\
+}									\
+static DEVICE_ATTR_RW(_name)
+
+static ssize_t dsi_display_store_choice(struct dsi_display *display,
+		bool *choice, const char *buf, size_t count)
+{
+	struct dsi_panel *panel = display->panel;
+	bool enable;
+	int ret;
+
+	if (!dsi_panel_has_hbm_range(panel))
+		return -EOPNOTSUPP;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&display->display_lock);
+	*choice = enable;
+	ret = dsi_panel_set_disp_param(panel,
+			panel->thermal_hbm_request && panel->thermal_hbm_limit ?
+			DISPPARAM_SET_THERMAL_HBM_DISABLE :
+			DISPPARAM_CLEAR_THERMAL_HBM_DISABLE);
+	mutex_unlock(&display->display_lock);
+	if (ret)
+		return ret;
+
+	if (dsi_panel_initialized(panel))
+		sde_connector_refresh_brightness(display->drm_conn);
+	return count;
+}
+
+DSI_DISPLAY_CHOICE_ATTR(auto_hbm);
+DSI_DISPLAY_CHOICE_ATTR(thermal_dimming);
+DSI_DISPLAY_CHOICE_ATTR(thermal_hbm_limit);
 
 static ssize_t mdss_fb_set_ea_enable(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
@@ -5248,6 +5361,9 @@ static struct attribute *display_fs_attrs[] = {
 	&dev_attr_hbm.attr,
 	&dev_attr_thermal_hbm_disabled.attr,
 	&dev_attr_msm_fb_ea_enable.attr,
+	&dev_attr_auto_hbm.attr,
+	&dev_attr_thermal_dimming.attr,
+	&dev_attr_thermal_hbm_limit.attr,
 	NULL,
 };
 

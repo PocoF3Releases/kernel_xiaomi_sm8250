@@ -640,8 +640,8 @@
         qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
         qcom,mdss-dsi-bl-min-level = <1>;
         qcom,mdss-dsi-bl-max-level = <2047>;
-        qcom,mdss-brightness-max-level = <2047>;
-        qcom,mdss-brightness-init-level = <536>;
+        qcom,mdss-brightness-max-level = <8191>;
+        qcom,mdss-brightness-init-level = <1072>;
         qcom,platform-te-gpio = <&tlmm 66 0>;
         qcom,platform-reset-gpio = <&tlmm 12 0>;
 };
