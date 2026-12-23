@@ -8,6 +8,7 @@ The Linux 4.19 kernel of our Android 17 sources for the POCO F3, Redmi K40 and M
 
 | Area | Change |
 | --- | --- |
+| Anti-flicker | DC dimming follows the brightness slider, works together with night light, and keeps dark shades and colors. |
 | Heat | The screen can dim and leave high brightness mode when the phone is hot. Each of these has its own switch in the driver. |
 | Wi-Fi | Downloads send fewer small replies (TCP ACKs) that compete with the data. This helps most when packets arrive out of order. `net.ipv4.tcp_ack_spacing_us` sets the spacing, `0` turns it off. |
 | Vibration | Xiaomi's own AW8697 driver for this phone, with checks for bad input and failed writes. |

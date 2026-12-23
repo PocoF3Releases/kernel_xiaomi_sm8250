@@ -930,7 +930,7 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		return 0;
 
 	if (!strcmp(panel->type, "primary"))
-		bl_lvl = ea_panel_calc_backlight(bl_lvl);
+		bl_lvl = ea_panel_calc_backlight(panel, bl_lvl);
 
 	DSI_DEBUG("backlight type:%d lvl:%d\n", bl->type, bl_lvl);
 

@@ -20,21 +20,23 @@
 #ifndef EXPOSURE_ADJUSTMENT_H
 #define EXPOSURE_ADJUSTMENT_H
 
-/**
- * Device-specific parameters
- * Modify these when porting
- * @ELVSS_OFF_THRESHOLD: Minimum backlight threshold for disable smart elvss
- * @EXPOSURE_ADJUSTMENT_MIN: Minimum available PCC coefficient for OLED panel
+/*
+ * Panel level kept while the picture is attenuated instead. The panel dims by
+ * flickering below it.
  */
 #define ELVSS_OFF_THRESHOLD        500
-#define EXPOSURE_ADJUSTMENT_MIN    2048
 
-/* Q15 unity: never amplify or clip colors when attenuation is not needed. */
-#define EXPOSURE_ADJUSTMENT_MAX    32768
+/*
+ * The picture keeps at least 3/8 of its light, dark shades and their colors
+ * get lost below that. The panel level does the rest.
+ */
+#define EA_MIN_SCALE               (SDE_CP_PCC_UNITY * 3 / 8)
 
+struct dsi_display;
 struct dsi_panel;
 
-void ea_panel_mode_ctrl(struct dsi_panel *panel, bool enable);
+void ea_panel_mode_ctrl(struct dsi_display *display, bool enable);
 bool ea_panel_is_enabled(void);
-u32 ea_panel_calc_backlight(u32 bl_lvl);
+u32 ea_panel_calc_backlight(struct dsi_panel *panel, u32 bl_lvl);
+void ea_panel_power_mode_changed(struct dsi_display *display);
 #endif /* EXPOSURE_ADJUSTMENT_H */

@@ -1476,10 +1476,108 @@ static int sde_cp_crtc_checkfeature(struct sde_cp_node *prop_node,
 	return ret;
 }
 
+/* Steps of the gamma table that may be skipped, 0.8 % of the light. */
+#define SDE_CP_PCC_MAX_LIFT 8
+
+static u32 sde_cp_scale_coeff(u32 coeff, u32 scale)
+{
+	/* Coefficients are signed 18 bit values with 15 fractional bits. */
+	s64 val = (s64)sign_extend32(coeff, 17) * scale;
+
+	return (u32)div_s64(val, SDE_CP_PCC_UNITY) & GENMASK(17, 0);
+}
+
+static struct sde_cp_node *sde_cp_get_node(struct sde_crtc *sde_crtc,
+					   u32 feature)
+{
+	struct sde_cp_node *prop_node;
+
+	list_for_each_entry(prop_node, &sde_crtc->feature_list, feature_list)
+		if (prop_node->feature == feature)
+			return prop_node;
+
+	return NULL;
+}
+
+static bool sde_cp_pgc_is_black(struct drm_msm_pgc_lut *lut, u32 step)
+{
+	/* Every entry holds two steps of 10 bits. */
+	u32 val = lut->c0[step / 2] | lut->c1[step / 2] | lut->c2[step / 2];
+
+	return !((val >> (step % 2 * 16)) & GENMASK(9, 0));
+}
+
+/*
+ * The gamma table that follows the color matrix shows its lowest steps as
+ * black in some color modes. An attenuated picture has its dark shades there.
+ * Return the offset that moves black to the last of these steps, so that
+ * shades above black get visible and black stays black.
+ */
+static u32 sde_cp_pcc_lift(struct sde_crtc *sde_crtc)
+{
+	struct sde_cp_node *node = sde_cp_get_node(sde_crtc,
+						   SDE_CP_CRTC_DSPP_GC);
+	struct drm_property_blob *blob;
+	struct drm_msm_pgc_lut *lut;
+	int i;
+
+	if (!node || !(node->prop_flags & DRM_MODE_PROP_BLOB))
+		return 0;
+
+	blob = node->blob_ptr;
+	if (!blob || blob->length != sizeof(*lut))
+		return 0;
+
+	lut = blob->data;
+	for (i = 0; i < SDE_CP_PCC_MAX_LIFT; i++)
+		if (!sde_cp_pgc_is_black(lut, i + 1))
+			break;
+
+	return i * SDE_CP_PCC_UNITY / (PGC_TBL_LEN * 2);
+}
+
+/*
+ * Attenuate the color matrix chosen by user space, or the identity matrix
+ * if there is none, so that both remain in effect.
+ */
+static void sde_cp_scale_pcc(struct sde_crtc *sde_crtc,
+			     struct sde_hw_cp_cfg *hw_cfg,
+			     struct drm_msm_pcc *pcc, bool *feature_enabled)
+{
+	struct drm_msm_pcc_coeff *coeff[] = { &pcc->r, &pcc->g, &pcc->b };
+	u32 scale = sde_crtc->pcc_scale;
+	u32 offset, lift;
+	int i;
+
+	if (!scale || scale == SDE_CP_PCC_UNITY)
+		return;
+
+	if (hw_cfg->payload && hw_cfg->len == sizeof(*pcc))
+		*pcc = *(struct drm_msm_pcc *)hw_cfg->payload;
+	else
+		*pcc = color_transform_pcc_cfg;
+
+	offset = sde_cp_pcc_lift(sde_crtc);
+	for (i = 0; i < ARRAY_SIZE(coeff); i++) {
+		/* Of the diagonal, so that a warm picture stays warm. */
+		lift = sde_cp_scale_coeff(i == 0 ? pcc->r.r : i == 1 ?
+				pcc->g.g : pcc->b.b, offset);
+		coeff[i]->c = sde_cp_scale_coeff(coeff[i]->c, scale) + lift;
+		coeff[i]->r = sde_cp_scale_coeff(coeff[i]->r, scale);
+		coeff[i]->g = sde_cp_scale_coeff(coeff[i]->g, scale);
+		coeff[i]->b = sde_cp_scale_coeff(coeff[i]->b, scale);
+	}
+
+	hw_cfg->payload = pcc;
+	hw_cfg->len = sizeof(*pcc);
+	*feature_enabled = true;
+}
+
 static void sde_cp_crtc_setfeature(struct sde_cp_node *prop_node,
 				   struct sde_crtc *sde_crtc)
 {
 	struct sde_hw_cp_cfg hw_cfg;
+	struct drm_msm_pcc pcc;
 	struct sde_hw_mixer *hw_lm;
 	struct sde_hw_dspp *hw_dspp;
 	u32 num_mixers = sde_crtc->num_mixers;
@@ -1489,6 +1587,8 @@ static void sde_cp_crtc_setfeature(struct sde_cp_node *prop_node,
 
 	memset(&hw_cfg, 0, sizeof(hw_cfg));
 	sde_cp_get_hw_payload(prop_node, &hw_cfg, &feature_enabled);
+	if (prop_node->feature == SDE_CP_CRTC_DSPP_PCC)
+		sde_cp_scale_pcc(sde_crtc, &hw_cfg, &pcc, &feature_enabled);
 	hw_cfg.num_of_mixers = sde_crtc->num_mixers;
 	hw_cfg.last_feature = 0;
 
@@ -1976,6 +2076,18 @@ exit:
 
 }
 
+static void sde_cp_mark_dirty(struct sde_crtc *sde_crtc, u32 feature)
+{
+	struct sde_cp_node *prop_node = sde_cp_get_node(sde_crtc, feature);
+
+	if (!prop_node)
+		return;
+
+	list_del_init(&prop_node->active_list);
+	list_del_init(&prop_node->dirty_list);
+	sde_cp_update_list(prop_node, sde_crtc, true);
+}
+
 int sde_cp_crtc_set_property(struct drm_crtc *crtc,
 				struct drm_property *property,
 				uint64_t val)
@@ -2100,6 +2212,12 @@ int sde_cp_crtc_set_property(struct drm_crtc *crtc,
 		list_del_init(&prop_node->active_list);
 		/* Mark the feature as dirty */
 		sde_cp_update_list(prop_node, sde_crtc, true);
+
+		/* The offset of an attenuated picture depends on this table. */
+		if (prop_node->feature == SDE_CP_CRTC_DSPP_GC &&
+		    sde_crtc->pcc_scale &&
+		    sde_crtc->pcc_scale != SDE_CP_PCC_UNITY)
+			sde_cp_mark_dirty(sde_crtc, SDE_CP_CRTC_DSPP_PCC);
 	}
 
 	if (fod_changed) {
@@ -2108,6 +2226,43 @@ int sde_cp_crtc_set_property(struct drm_crtc *crtc,
 exit:
 	mutex_unlock(&sde_crtc->crtc_cp_lock);
 	return ret;
+}
+
+int sde_cp_crtc_set_pcc_scale(struct drm_crtc *crtc, u32 scale)
+{
+	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
+	struct sde_cp_node *prop_node;
+	int ret = 0;
+
+	mutex_lock(&sde_crtc->crtc_cp_lock);
+	if ((sde_crtc->pcc_scale ? : SDE_CP_PCC_UNITY) == scale)
+		goto exit;
+
+	prop_node = sde_cp_get_node(sde_crtc, SDE_CP_CRTC_DSPP_PCC);
+	if (!prop_node) {
+		ret = -ENOENT;
+		goto exit;
+	}
+
+	sde_crtc->pcc_scale = scale;
+	sde_cp_mark_dirty(sde_crtc, SDE_CP_CRTC_DSPP_PCC);
+	ret = 1;
+exit:
+	mutex_unlock(&sde_crtc->crtc_cp_lock);
+	return ret;
+}
+
+bool sde_cp_crtc_pcc_pending(struct drm_crtc *crtc)
+{
+	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
+	struct sde_cp_node *prop_node;
+	bool pending;
+
+	mutex_lock(&sde_crtc->crtc_cp_lock);
+	prop_node = sde_cp_get_node(sde_crtc, SDE_CP_CRTC_DSPP_PCC);
+	pending = prop_node && !list_empty(&prop_node->dirty_list);
+	mutex_unlock(&sde_crtc->crtc_cp_lock);
+	return pending;
 }
 
 int sde_cp_crtc_get_property(struct drm_crtc *crtc,
