@@ -299,6 +299,8 @@ EXPORT_SYMBOL(tcp_have_smc);
 int sysctl_tcp_delack_seg __read_mostly = TCP_DELACK_SEG;
 EXPORT_SYMBOL(sysctl_tcp_delack_seg);
 
+int sysctl_tcp_ack_spacing_us __read_mostly = 250;
+
 int sysctl_tcp_use_userconfig __read_mostly;
 EXPORT_SYMBOL(sysctl_tcp_use_userconfig);
 
@@ -1580,6 +1582,9 @@ static void tcp_cleanup_rbuf(struct sock *sk, int copied)
 		      !atomic_read(&sk->sk_rmem_alloc)))
 			time_to_ack = true;
 	}
+
+	if (time_to_ack && tcp_space_ack(sk))
+		time_to_ack = false;
 
 	/* We send an ACK if we can now advertise a non-zero window
 	 * which has been raised "significantly".

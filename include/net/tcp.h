@@ -262,6 +262,7 @@ extern atomic_long_t tcp_memory_allocated;
 
 /* sysctl variables for controlling various tcp parameters */
 extern int sysctl_tcp_delack_seg;
+extern int sysctl_tcp_ack_spacing_us;
 extern int sysctl_tcp_use_userconfig;
 
 extern struct percpu_counter tcp_sockets_allocated;
@@ -365,6 +366,8 @@ extern int tcp_use_userconfig_sysctl_handler(struct ctl_table *table,
 extern int tcp_proc_delayed_ack_control(struct ctl_table *table, int write,
 				void *buffer, size_t *length,
 				loff_t *ppos);
+
+bool tcp_space_ack(struct sock *sk);
 
 static inline void tcp_dec_quickack_mode(struct sock *sk)
 {

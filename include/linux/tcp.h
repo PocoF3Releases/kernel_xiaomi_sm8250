@@ -313,6 +313,7 @@ struct tcp_sock {
 
 	struct hrtimer	pacing_timer;
 	struct hrtimer	compressed_ack_timer;
+	u64	last_ack_ns;	/* when the last ACK was sent */
 
 	/* from STCP, retrans queue hinting */
 	struct sk_buff* lost_skb_hint;
