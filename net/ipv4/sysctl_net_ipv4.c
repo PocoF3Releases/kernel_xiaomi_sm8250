@@ -54,6 +54,7 @@ static u32 u32_max_div_HZ = UINT_MAX / HZ;
 static int one_day_secs = 24 * 3600;
 static int tcp_delack_seg_min = TCP_DELACK_MIN;
 static int tcp_delack_seg_max = 60;
+static int tcp_ack_spacing_us_max = 5000;
 static int tcp_use_userconfig_min;
 static int tcp_use_userconfig_max = 1;
 
@@ -503,6 +504,15 @@ static struct ctl_table ipv4_table[] = {
 		.proc_handler	= tcp_proc_delayed_ack_control,
 		.extra1		= &tcp_delack_seg_min,
 		.extra2		= &tcp_delack_seg_max,
+	},
+	{
+		.procname	= "tcp_ack_spacing_us",
+		.data		= &sysctl_tcp_ack_spacing_us,
+		.maxlen		= sizeof(sysctl_tcp_ack_spacing_us),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &tcp_ack_spacing_us_max,
 	},
 	{
 		.procname       = "tcp_use_userconfig",

@@ -5386,6 +5386,38 @@ static inline void tcp_data_snd_check(struct sock *sk)
 	tcp_check_space(sk);
 }
 
+/* A download whose packets arrive out of order gets an ACK for almost every
+ * packet, because neither GRO nor delayed ACKs can cover them. On Wi-Fi those
+ * ACKs cost the access point as much as data. Leave at least
+ * sysctl_tcp_ack_spacing_us between two ACKs of a connection: one that is due
+ * earlier is sent by compressed_ack_timer, and covers all that came until then.
+ * Sparse traffic is not delayed, its last ACK is long ago.
+ */
+bool tcp_space_ack(struct sock *sk)
+{
+	u64 spacing = (u64)READ_ONCE(sysctl_tcp_ack_spacing_us) * NSEC_PER_USEC;
+	struct tcp_sock *tp = tcp_sk(sk);
+	u64 elapsed;
+
+	if (!spacing || !tcp_is_sack(tp) || tcp_in_quickack_mode(sk) ||
+	    inet_csk(sk)->icsk_ack.pending & ICSK_ACK_NOW)
+		return false;
+
+	if (hrtimer_is_queued(&tp->compressed_ack_timer))
+		return true;
+
+	elapsed = tcp_clock_ns() - tp->last_ack_ns;
+	if (elapsed >= spacing)
+		return false;
+
+	tp->compressed_ack = TCP_FASTRETRANS_THRESH + 1;
+	sock_hold(sk);
+	hrtimer_start(&tp->compressed_ack_timer,
+		      ns_to_ktime(spacing - elapsed),
+		      HRTIMER_MODE_REL_PINNED_SOFT);
+	return true;
+}
+
 /*
  * Check if sending an ack is needed.
  */
@@ -5409,7 +5441,8 @@ static void __tcp_ack_snd_check(struct sock *sk, int ofo_possible)
 	    /* Protocol state mandates a one-time immediate ACK */
 	    inet_csk(sk)->icsk_ack.pending & ICSK_ACK_NOW) {
 send_now:
-		tcp_send_ack(sk);
+		if (!tcp_space_ack(sk))
+			tcp_send_ack(sk);
 		return;
 	}
 
@@ -5418,7 +5451,7 @@ send_now:
 		return;
 	}
 
-	if (!tcp_is_sack(tp) ||
+	if (!tcp_is_sack(tp) || READ_ONCE(sysctl_tcp_ack_spacing_us) ||
 	    tp->compressed_ack >= READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_comp_sack_nr))
 		goto send_now;
 

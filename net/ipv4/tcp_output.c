@@ -183,6 +183,8 @@ static inline void tcp_event_ack_sent(struct sock *sk, u32 rcv_nxt)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 
+	tp->last_ack_ns = tcp_clock_ns();
+
 	if (unlikely(tp->compressed_ack > TCP_FASTRETRANS_THRESH)) {
 		NET_ADD_STATS(sock_net(sk), LINUX_MIB_TCPACKCOMPRESSED,
 			      tp->compressed_ack - TCP_FASTRETRANS_THRESH);
