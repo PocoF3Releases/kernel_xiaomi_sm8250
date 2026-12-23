@@ -1117,8 +1117,11 @@ int dsi_display_set_power(struct drm_connector *connector,
 	DSI_DEBUG("Power mode transition from %d to %d %s",
 			display->panel->power_mode, power_mode,
 			rc ? "failed" : "successful");
-	if (!rc)
+	if (!rc && display->panel->power_mode != power_mode) {
 		display->panel->power_mode = power_mode;
+		if (display == get_main_display())
+			ea_panel_power_mode_changed(display);
+	}
 
 	return rc;
 }
@@ -5200,7 +5203,7 @@ static ssize_t mdss_fb_set_ea_enable(struct device *dev,
 		return ret;
 
 	mutex_lock(&display->display_lock);
-	ea_panel_mode_ctrl(display->panel, enable);
+	ea_panel_mode_ctrl(display, enable);
 	mutex_unlock(&display->display_lock);
 	return count;
 }

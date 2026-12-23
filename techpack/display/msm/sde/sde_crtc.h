@@ -335,6 +335,8 @@ struct sde_crtc {
 
 	struct mutex crtc_lock;
 	struct mutex crtc_cp_lock;
+	/* attenuation of the color matrix, 0 if never set; crtc_cp_lock */
+	u32 pcc_scale;
 	struct mutex vblank_modeset_ctrl_lock;
 
 	atomic_t frame_pending;

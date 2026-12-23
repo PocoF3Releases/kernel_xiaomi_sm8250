@@ -219,4 +219,24 @@ void sde_cp_crtc_enable(struct drm_crtc *crtc);
  * @crtc:  Pointer to drm_crtc.
  */
 void sde_cp_crtc_disable(struct drm_crtc *crtc);
+
+/* Scale of the PCC coefficients that changes nothing */
+#define SDE_CP_PCC_UNITY 32768
+
+/**
+ * sde_cp_crtc_set_pcc_scale(): attenuate the color matrix of the crtc
+ * @crtc:  Pointer to crtc.
+ * @scale: Factor applied to all coefficients, up to SDE_CP_PCC_UNITY.
+ *
+ * Takes effect with the next commit. Returns 1 if the scale has changed, 0 if
+ * it has not or a negative error.
+ */
+int sde_cp_crtc_set_pcc_scale(struct drm_crtc *crtc, u32 scale);
+
+/**
+ * sde_cp_crtc_pcc_pending(): check if a new color matrix waits for a commit
+ * @crtc:  Pointer to crtc.
+ */
+bool sde_cp_crtc_pcc_pending(struct drm_crtc *crtc);
+
 #endif /*_SDE_COLOR_PROCESSING_H */
