@@ -5208,7 +5208,8 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	mi_cfg->cabc_current_status = 0;
 
 	mutex_unlock(&panel->panel_lock);
-	if (!rc && panel->panel_initialized && panel->hbm_mode)
+	if (!rc && panel->panel_initialized && panel->hbm_mode &&
+	    !dsi_panel_has_hbm_range(panel))
 		rc = dsi_panel_apply_hbm_mode(panel);
 	return rc;
 }
@@ -5474,6 +5475,33 @@ int dsi_panel_post_unprepare(struct dsi_panel *panel)
 error:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
+}
+
+u32 dsi_panel_map_hbm_range(struct dsi_panel *panel, u32 brightness, bool *hbm)
+{
+	struct dsi_backlight_config *bl = &panel->bl_config;
+	u32 normal_max = bl->brightness_max_level / 2;
+
+	*hbm = brightness && !panel->mi_cfg.thermal_hbm_disabled &&
+	       (panel->hbm_mode ||
+		(panel->auto_hbm && brightness > normal_max));
+	if (!brightness)
+		return 0;
+
+	if (*hbm) {
+		/*
+		 * The lowest level in high brightness mode is as bright as the
+		 * highest one without it. The HBM switch keeps the mode on for
+		 * all brightness levels.
+		 */
+		if (brightness > normal_max && !panel->hbm_mode)
+			brightness -= normal_max;
+		return clamp(brightness / 2, bl->bl_min_level, bl->bl_max_level);
+	}
+
+	brightness = min(brightness, normal_max);
+	return bl->bl_min_level + DIV_ROUND_CLOSEST((brightness - 1) *
+			(bl->bl_max_level - bl->bl_min_level), normal_max - 1);
 }
 
 int dsi_panel_apply_hbm_mode(struct dsi_panel *panel)

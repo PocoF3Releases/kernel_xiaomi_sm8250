@@ -1012,4 +1012,10 @@ void sde_connector_fod_notify(struct drm_connector *connector);
 struct dsi_display;
 void sde_crtc_fod_ui_ready(struct dsi_display *display, int type, int value);
 
+/**
+ * sde_connector_refresh_brightness - send the current brightness again
+ * @connector: Pointer to drm connector object
+ */
+void sde_connector_refresh_brightness(struct drm_connector *connector);
+
 #endif /* _SDE_CONNECTOR_H_ */

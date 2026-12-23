@@ -87,6 +87,9 @@ static int bd_cdev_set_cur_brightness_clone(struct thermal_cooling_device *cdev,
 				bd->thermal_brightness_clone_limit;
 	bd->props.brightness_clone = brightness_lvl;
         sysfs_notify(&bd->dev.kobj, NULL, "brightness_clone");
+	/* No daemon carries the limit over if the panel uses the same range. */
+	if (dsi_panel_has_hbm_range(cdev_clone->panel))
+		backlight_update_status(bd);
 #else
 	sysfs_notify(&cdev->device.kobj, NULL, "cur_state");
 #endif

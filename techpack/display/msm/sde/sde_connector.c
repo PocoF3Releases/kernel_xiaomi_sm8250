@@ -106,10 +106,20 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		int bl_min = display->panel->bl_config.bl_min_level ? : 1;
 		int bl_range = display->panel->bl_config.bl_max_level - bl_min;
 
-		/* map UI brightness into driver backlight level rounding it */
-		bl_lvl = bl_min + DIV_ROUND_CLOSEST((brightness - 1) * bl_range,
-			display->panel->bl_config.brightness_max_level - 1);
+		if (dsi_panel_has_hbm_range(display->panel)) {
+			/* A thermal limit must not blank the screen. */
+			if (display->panel->thermal_dimming)
+				brightness = min(brightness,
+					max(bd->thermal_brightness_clone_limit, 1));
+			bl_lvl = dsi_panel_map_hbm_range(display->panel,
+					brightness, &display->panel->hbm_request);
+		} else {
+			/* map UI brightness into driver backlight level rounding it */
+			bl_lvl = bl_min + DIV_ROUND_CLOSEST((brightness - 1) * bl_range,
+				display->panel->bl_config.brightness_max_level - 1);
+		}
 	} else {
+		display->panel->hbm_request = false;
 		bl_lvl = 0;
 	}
 
@@ -133,6 +143,14 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 	}
 
 	return rc;
+}
+
+void sde_connector_refresh_brightness(struct drm_connector *connector)
+{
+	struct sde_connector *c_conn = to_sde_connector(connector);
+
+	if (c_conn->bl_device)
+		backlight_update_status(c_conn->bl_device);
 }
 
 static int sde_backlight_device_get_brightness(struct backlight_device *bd)

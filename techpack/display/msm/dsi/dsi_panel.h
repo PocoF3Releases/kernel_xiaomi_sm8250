@@ -245,6 +245,14 @@ struct dsi_panel {
 	struct brightness_alpha_pair *fod_dim_lut;
 	u32 fod_dim_lut_count;
 	int hbm_mode;
+	/* the requested brightness needs high brightness mode */
+	bool hbm_request;
+	/* choices of the user, see the attributes of the same name */
+	bool auto_hbm;
+	bool thermal_dimming;
+	bool thermal_hbm_limit;
+	/* the thermal daemon wants high brightness mode off */
+	bool thermal_hbm_request;
 };
 
 static inline bool dsi_panel_ulps_feature_enabled(struct dsi_panel *panel)
@@ -386,5 +394,17 @@ int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status);
 u32 dsi_panel_get_fod_dim_alpha(struct dsi_panel *panel);
 
 int dsi_panel_apply_hbm_mode(struct dsi_panel *panel);
+
+/*
+ * The upper half of the brightness range is high brightness mode, as in the
+ * brightness_clone range of the stock software.
+ */
+static inline bool dsi_panel_has_hbm_range(struct dsi_panel *panel)
+{
+	return panel->bl_config.brightness_max_level > panel->bl_config.bl_max_level &&
+	       panel->bl_config.brightness_max_level == panel->mi_cfg.max_brightness_clone;
+}
+
+u32 dsi_panel_map_hbm_range(struct dsi_panel *panel, u32 brightness, bool *hbm);
 
 #endif /* _DSI_PANEL_H_ */
