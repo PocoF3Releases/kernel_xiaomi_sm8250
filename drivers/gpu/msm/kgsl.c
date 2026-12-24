@@ -991,7 +991,7 @@ static struct kgsl_process_private *kgsl_process_private_new(
 	list_for_each_entry(private, &kgsl_driver.process_list, list) {
 		if (private->pid == cur_pid) {
 			if (!kgsl_process_private_get(private)) {
-				private = ERR_PTR(-EINVAL);
+				private = ERR_PTR(-EEXIST);
 			}else{
 				mutex_lock(&private->private_mutex);
 				private->fd_count++;
