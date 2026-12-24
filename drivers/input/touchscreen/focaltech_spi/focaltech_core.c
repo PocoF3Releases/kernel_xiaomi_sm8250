@@ -1980,6 +1980,8 @@ static int fts_ts_resume(struct device *dev)
 
 	ts_data->poweroff_on_sleep = false;
 	ts_data->suspended = false;
+	/* The cable may have changed while the controller could not be told. */
+	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	FTS_FUNC_EXIT();
 	return 0;
 }
@@ -2002,6 +2004,8 @@ static int fts_pm_resume(struct device *dev)
 	FTS_INFO("system resumes from pm_suspend");
 	ts_data->pm_suspend = false;
 	complete(&ts_data->pm_completion);
+	/* Cable events were dropped until now. */
+	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	return 0;
 }
 
