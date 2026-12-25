@@ -1,6 +1,6 @@
 # Redline kernel
 
-The Linux 4.19 kernel of our Android 17 sources for the POCO F3, Redmi K40 and Mi 11X (`alioth`). It starts from the LineageOS kernel for Xiaomi SM8250 devices, which follows the long-term CIP branch, and adds fixes for the screen, touch, charging, Wi-Fi and graphics.
+The Linux 4.19 kernel of our Android 17 sources for the POCO F3, Redmi K40 and Mi 11X (`alioth`). It starts from the LineageOS kernel for the Snapdragon 865 family (SM8250), which follows the long-term CIP branch, and adds fixes for the screen, touch, charging, Wi-Fi and graphics.
 
 [Build guide](https://github.com/PocoF3Releases) · [Telegram](https://t.me/PocoF3_Updates) · [Kernel notes](https://github.com/PocoF3Releases/Agents.md/blob/main/memory/kernel-frameworks.md) · [Security policy](SECURITY.md)
 
@@ -57,6 +57,6 @@ Good to know before you port or debug:
 
 ## Credits
 
-Based on [LineageOS/android_kernel_xiaomi_sm8250](https://github.com/LineageOS/android_kernel_xiaomi_sm8250), with code from Xiaomi, Qualcomm and the Linux community. The authors are kept in the commits.
+Based on [LineageOS/android_kernel_qcom_sm8250](https://github.com/LineageOS/android_kernel_qcom_sm8250) (`lineage-20`), with code from Xiaomi, Qualcomm and the Linux community. The authors are kept in the commits.
 
 The kernel is licensed under GPL-2.0 with the Linux syscall note. See [COPYING](COPYING) and the notices in each file. The original kernel documentation starts at [README](README).
