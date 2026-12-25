@@ -3999,6 +3999,10 @@ static irqreturn_t fg_vbatt_low_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+#ifdef CONFIG_BATT_VERIFY_BY_DS28E16
+static void fg_gen4_reset_batt_identity(struct fg_gen4_chip *chip);
+#endif
+
 static irqreturn_t fg_batt_missing_irq_handler(int irq, void *data)
 {
 	struct fg_dev *fg = data;
@@ -4040,6 +4044,9 @@ static irqreturn_t fg_batt_missing_irq_handler(int irq, void *data)
 	}
 
 	clear_battery_profile(fg);
+#ifdef CONFIG_BATT_VERIFY_BY_DS28E16
+	fg_gen4_reset_batt_identity(chip);
+#endif
 	schedule_delayed_work(&fg->profile_load_work, 0);
 
 	if (fg->fg_psy)
@@ -4825,6 +4832,23 @@ static void ds_page0_work(struct work_struct *work)
 		    READ_ONCE(chip->replacement_profile_fallback))
 			mod_delayed_work(system_wq, &fg->profile_load_work, 0);
 	}
+}
+
+/* Another pack may have been connected: forget what the last one said. */
+static void fg_gen4_reset_batt_identity(struct fg_gen4_chip *chip)
+{
+	WRITE_ONCE(chip->ds_romid_valid, false);
+	WRITE_ONCE(chip->ds_page0_valid, false);
+	memset(chip->ds_romid, 0, sizeof(chip->ds_romid));
+	memset(chip->ds_status, 0, sizeof(chip->ds_status));
+	memset(chip->ds_page0, 0, sizeof(chip->ds_page0));
+	retry_batt_profile = 0;
+	retry_battery_authentic_result = 0;
+	retry_ds_romid = 0;
+	retry_ds_status = 0;
+	retry_ds_page0 = 0;
+	mod_delayed_work(system_wq, &chip->battery_authentic_work,
+			 msecs_to_jiffies(battery_authentic_period_ms));
 }
 
 static int sync_cycle_count(struct fg_gen4_chip *chip)
