@@ -1471,6 +1471,13 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			ret = -ERANGE;
 		if (ret < 0) {
 			pr_err_ratelimited("Battery voltage data unavailable or out of range, rc=%d\n", ret);
+			/*
+			 * Nothing runs yet, so there is nothing to stop. Leaving
+			 * through the exit state would send a new request to the
+			 * charger twice a second until the data arrives.
+			 */
+			if (pdpm->state == PD_PM_STATE_ENTRY && ret != -ERANGE)
+				return 0;
 			stop_sw = false;
 			recover = ret != -ERANGE;
 			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
