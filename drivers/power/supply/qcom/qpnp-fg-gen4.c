@@ -363,6 +363,7 @@ struct fg_gen4_chip {
 	struct thermal_zone_device *replacement_tz[FG_GEN4_MAX_REPL_TEMP_ZONES];
 	int			replacement_temp_notified;
 	bool			replacement_temp_warned;
+	bool			profile_never_loaded;
 	int			cl_max_cap_inc_normal;
 	int			profile_max_voltage_uv;
 	int                     hw_country;
@@ -2630,6 +2631,9 @@ static bool is_profile_load_required(struct fg_gen4_chip *chip)
 		return false;
 	}
 
+	/* The gauge keeps this bit for as long as a pack powers it. */
+	chip->profile_never_loaded = !(val & PROFILE_LOAD_BIT);
+
 	/* Check if integrity bit is set */
 	if (val & PROFILE_LOAD_BIT) {
 		fg_dbg(fg, FG_STATUS, "Battery profile integrity bit is set\n");
@@ -2912,7 +2916,15 @@ static void profile_load_work(struct work_struct *work)
 	if (!is_profile_load_required(chip))
 		goto done;
 
-	/* A profile update is not evidence that the physical cell is new. */
+	/*
+	 * A profile update is not evidence that the physical cell is new. A
+	 * gauge that lost its memory is: the pack was disconnected, and the
+	 * cycle counters hold nothing that belongs to the pack connected now.
+	 */
+	if (chip->profile_never_loaded) {
+		chip->profile_never_loaded = false;
+		clear_cycle_count(chip->counter);
+	}
 
 	fg_dbg(fg, FG_STATUS, "profile loading started\n");
 
