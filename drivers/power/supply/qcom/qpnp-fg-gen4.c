@@ -314,6 +314,8 @@ struct fg_gen4_chip {
 	unsigned char		ds_status[8];
 	struct delayed_work	ds_page0_work;
 	unsigned char		ds_page0[16];
+	bool			ds_romid_valid;
+	bool			ds_page0_valid;
 #endif
 	struct work_struct	pl_current_en_work;
 	struct completion	mem_attn;
@@ -2318,8 +2320,17 @@ static int fg_gen4_get_batt_profile(struct fg_dev *fg)
 		}
 
 		/* A recognized vendor may name a profile absent from this DT. */
-		if (!fg->profile_already_find && IS_ERR_OR_NULL(profile_node))
-			retry_batt_profile++;
+		if (!fg->profile_already_find && IS_ERR_OR_NULL(profile_node)) {
+			/*
+			 * Once the chip of the pack was read, waiting cannot
+			 * turn an unknown vendor into a known one.
+			 */
+			if (READ_ONCE(chip->ds_romid_valid) &&
+			    READ_ONCE(chip->ds_page0_valid))
+				retry_batt_profile = BATT_PROFILE_RETRY_COUNT_MAX;
+			else
+				retry_batt_profile++;
+		}
 
 		if (retry_batt_profile < BATT_PROFILE_RETRY_COUNT_MAX
 				&& !fg->profile_already_find) {
@@ -4659,7 +4670,8 @@ static void pl_enable_work(struct work_struct *work)
 #ifdef CONFIG_BATT_VERIFY_BY_DS28E16
 
 static int battery_authentic_period_ms = 1000;
-#define BATTERY_AUTHENTIC_COUNT_MAX 5
+/* The chip repeats a failed verification after five seconds, several times. */
+#define BATTERY_AUTHENTIC_COUNT_MAX 30
 static int retry_battery_authentic_result;
 static void battery_authentic_work(struct work_struct *work)
 {
@@ -4805,6 +4817,13 @@ static void ds_page0_work(struct work_struct *work)
 			pval.arrayval[4], pval.arrayval[5], pval.arrayval[6], pval.arrayval[7],
 			pval.arrayval[8], pval.arrayval[9], pval.arrayval[10], pval.arrayval[11],
 			pval.arrayval[12], pval.arrayval[13], pval.arrayval[14], pval.arrayval[15]);
+		/*
+		 * The vendor is known now. Choose the profile at once, also if
+		 * the chip answered only after the fallback had been chosen.
+		 */
+		if (!fg->profile_available ||
+		    READ_ONCE(chip->replacement_profile_fallback))
+			mod_delayed_work(system_wq, &fg->profile_load_work, 0);
 	}
 }
 
@@ -5449,6 +5468,8 @@ static int fg_psy_get_property(struct power_supply *psy,
 					POWER_SUPPLY_PROP_ROMID, &b_val);
 		memcpy(pval->arrayval, b_val.arrayval, 8);
 		memcpy(chip->ds_romid, b_val.arrayval, 8);
+		if (rc >= 0)
+			WRITE_ONCE(chip->ds_romid_valid, true);
 		break;
 	case POWER_SUPPLY_PROP_CHIP_OK:
 		if (fg->max_verify_psy == NULL)
@@ -5475,6 +5496,8 @@ static int fg_psy_get_property(struct power_supply *psy,
 					POWER_SUPPLY_PROP_PAGE0_DATA, &b_val);
 		memcpy(pval->arrayval, b_val.arrayval, 16);
 		memcpy(chip->ds_page0, b_val.arrayval, 16);
+		if (rc >= 0)
+			WRITE_ONCE(chip->ds_page0_valid, true);
 		break;
 #endif
 	case POWER_SUPPLY_PROP_CAPACITY:
