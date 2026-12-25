@@ -137,12 +137,17 @@ void ea_panel_power_mode_changed(struct dsi_display *display)
 {
 	struct dsi_panel *panel = display->panel;
 
-	if (!pcc_backlight_enable)
+	if (ea_panel_in_low_power(panel)) {
+		if (pcc_backlight_enable)
+			ea_panel_set_scale(SDE_CP_PCC_UNITY);
+		return;
+	}
+
+	/* Leaving low power also turns the high brightness mode off. */
+	if (!pcc_backlight_enable && !dsi_panel_has_hbm_range(panel))
 		return;
 
-	if (ea_panel_in_low_power(panel))
-		ea_panel_set_scale(SDE_CP_PCC_UNITY);
-	else if (panel->power_mode == SDE_MODE_DPMS_ON &&
+	if (panel->power_mode == SDE_MODE_DPMS_ON &&
 		 panel->bl_config.bl_level)
 		dsi_display_set_backlight(display->drm_conn, display,
 					  panel->bl_config.bl_level);
