@@ -993,6 +993,22 @@ static int fg_gen4_get_reported_batt_temp(struct fg_dev *fg, int *val)
 	return 0;
 }
 
+/*
+ * Capacity learning is only allowed in a temperature window. The thermistor
+ * of an unidentified replacement pack reads far too cold for it.
+ */
+static int fg_gen4_get_learning_temp(struct fg_dev *fg, int pack_temp)
+{
+	struct fg_gen4_chip *chip = container_of(fg, struct fg_gen4_chip, fg);
+	int temp;
+
+	if (!READ_ONCE(chip->replacement_profile_fallback) ||
+	    fg_gen4_get_reported_batt_temp(fg, &temp) < 0)
+		return pack_temp;
+
+	return temp;
+}
+
 static int fg_gen4_tz_get_temp(void *data, int *temperature)
 {
 	struct fg_dev *fg = (struct fg_dev *)data;
@@ -4118,7 +4134,9 @@ static irqreturn_t fg_delta_msoc_irq_handler(int irq, void *data)
 			batt_soc_cp = div64_u64(
 					(u64)(u32)batt_soc * CENTI_FULL_SOC,
 					BATT_SOC_32BIT);
-			cap_learning_update(chip->cl, batt_temp, batt_soc_cp,
+			cap_learning_update(chip->cl,
+				fg_gen4_get_learning_temp(fg, batt_temp),
+				batt_soc_cp,
 				fg->charge_status, fg->charge_done,
 				input_present, is_qnovo_en(fg));
 		}
@@ -4901,7 +4919,8 @@ static void status_change_work(struct work_struct *work)
 
 	batt_soc_cp = div64_u64((u64)(u32)batt_soc * CENTI_FULL_SOC,
 				BATT_SOC_32BIT);
-	cap_learning_update(chip->cl, batt_temp, batt_soc_cp,
+	cap_learning_update(chip->cl, fg_gen4_get_learning_temp(fg, batt_temp),
+			batt_soc_cp,
 			fg->charge_status, fg->charge_done, input_present,
 			qnovo_en);
 
