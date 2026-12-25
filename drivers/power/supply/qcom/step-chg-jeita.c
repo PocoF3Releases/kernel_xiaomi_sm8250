@@ -68,6 +68,8 @@ struct step_chg_info {
 	int			jeita_cold_fcc_index;
 	int			step_index;
 	int			get_config_retry_count;
+	bool			use_safest_profile;
+	bool			safest_profile_in_use;
 	int			jeita_hot_th;
 	int			jeita_cold_th;
 	int			jeita_cool_th;
@@ -102,6 +104,7 @@ static struct step_chg_info *the_chip;
 #define BATT_HOT_DECIDEGREE_MAX			600
 #define GET_CONFIG_DELAY_MS		2000
 #define GET_CONFIG_RETRY_COUNT		50
+#define SAFEST_PROFILE_RECHECK_MS	30000
 #define WAIT_BATT_ID_READY_MS		200
 
 static bool is_batt_available(struct step_chg_info *chip)
@@ -113,6 +116,29 @@ static bool is_batt_available(struct step_chg_info *chip)
 		return false;
 
 	return true;
+}
+
+/*
+ * The profile with the lowest charging voltage. Its limits are used if the
+ * fuel gauge never names the profile it loaded.
+ */
+static struct device_node *step_chg_safest_profile(struct device_node *batt_node)
+{
+	struct device_node *child, *best = NULL;
+	u32 fv, best_fv = U32_MAX;
+
+	for_each_available_child_of_node(batt_node, child) {
+		if (of_property_read_u32(child, "qcom,max-voltage-uv", &fv) ||
+		    !of_find_property(child, "qcom,jeita-fv-ranges", NULL) ||
+		    !of_find_property(child, "qcom,jeita-fcc-ranges", NULL))
+			continue;
+		if (fv < best_fv) {
+			best_fv = fv;
+			best = child;
+		}
+	}
+
+	return best;
 }
 
 static bool is_bms_available(struct step_chg_info *chip)
@@ -303,16 +329,19 @@ static int get_step_chg_jeita_setting_from_profile(struct step_chg_info *chip)
 		/* Equal ID resistors cannot distinguish alioth replacement packs. */
 		rc = power_supply_get_property(chip->bms_psy,
 				POWER_SUPPLY_PROP_BATTERY_TYPE, &prop);
-		if (rc < 0 || !prop.strval) {
-			of_node_put(batt_node);
-			return -EBUSY;
-		}
-		profile_node = of_batterydata_get_best_profile(batt_node,
-				batt_id_ohms / 1000, prop.strval);
+		profile_node = NULL;
+		chip->safest_profile_in_use = false;
+		if (rc >= 0 && prop.strval)
+			profile_node = of_batterydata_get_best_profile(batt_node,
+					batt_id_ohms / 1000, prop.strval);
 		/* Loading/unknown names must not silently select the first pack. */
 		if (IS_ERR_OR_NULL(profile_node)) {
-			of_node_put(batt_node);
-			return -EBUSY;
+			if (!chip->use_safest_profile) {
+				of_node_put(batt_node);
+				return -EBUSY;
+			}
+			profile_node = step_chg_safest_profile(batt_node);
+			chip->safest_profile_in_use = !!profile_node;
 		}
 	} else {
 		profile_node = of_batterydata_get_best_profile(batt_node,
@@ -488,6 +517,16 @@ static void get_config_work(struct work_struct *work)
 						chip->get_config_retry_count);
 				goto reschedule;
 			}
+			/*
+			 * The fuel gauge never named its profile. Without limits
+			 * there would be no temperature protection, so charge by
+			 * the most careful profile.
+			 */
+			if (!chip->use_safest_profile) {
+				chip->use_safest_profile = true;
+				pr_warn("No battery profile name, using the profile with the lowest voltage\n");
+				get_step_chg_jeita_setting_from_profile(chip);
+			}
 		}
 	}
 
@@ -508,6 +547,11 @@ static void get_config_work(struct work_struct *work)
 			chip->jeita_fv_config->fv_cfg[i].low_threshold,
 			chip->jeita_fv_config->fv_cfg[i].high_threshold,
 			chip->jeita_fv_config->fv_cfg[i].value);
+
+	/* Take the real profile as soon as the fuel gauge names it. */
+	if (chip->safest_profile_in_use)
+		schedule_delayed_work(&chip->get_config_work,
+				msecs_to_jiffies(SAFEST_PROFILE_RECHECK_MS));
 
 	return;
 
@@ -1076,6 +1120,7 @@ static int handle_battery_insertion(struct step_chg_info *chip)
 			chip->step_chg_cfg_valid = false;
 			chip->sw_jeita_cfg_valid = false;
 			chip->get_config_retry_count = 0;
+			chip->use_safest_profile = false;
 		} else {
 			/*
 			 * Get config for the new inserted battery, delay
