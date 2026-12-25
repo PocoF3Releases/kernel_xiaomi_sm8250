@@ -2434,6 +2434,16 @@ static int fg_gen4_get_batt_profile(struct fg_dev *fg)
 		mutex_unlock(&chip->cl->lock);
 	}
 
+	/* The charger may have entered fast-charge mode before the pack was classified. */
+	if (replacement_fallback && chip->fastcharge_mode_enabled) {
+		union power_supply_propval prop = { .intval = 0 };
+
+		chip->fastcharge_mode_enabled = false;
+		if (usb_psy_initialized(fg))
+			power_supply_set_property(fg->usb_psy,
+				POWER_SUPPLY_PROP_FASTCHARGE_MODE, &prop);
+	}
+
 	return 0;
 }
 
@@ -5671,9 +5681,13 @@ static int fg_psy_get_property(struct power_supply *psy,
 		pval->intval = chip->calib_level;
 		break;
 	case POWER_SUPPLY_PROP_FASTCHARGE_MODE:
-		pval->intval = chip->fastcharge_mode_enabled;
+		pval->intval = chip->fastcharge_mode_enabled &&
+			!READ_ONCE(chip->replacement_profile_fallback);
 		break;
 	case POWER_SUPPLY_PROP_FFC_TERMINATION_CURRENT:
+		/* There is no fast-charge mode for an unidentified pack. */
+		if (READ_ONCE(chip->replacement_profile_fallback))
+			return -ENODATA;
 		pval->intval = fg->bp.ffc_term_curr_ma;
 		break;
 	case POWER_SUPPLY_PROP_SYS_TERMINATION_CURRENT:
@@ -5794,7 +5808,13 @@ static int fg_psy_set_property(struct power_supply *psy,
 		rc = fg_gen4_set_calibrate_level(chip, pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_FASTCHARGE_MODE:
-		chip->fastcharge_mode_enabled = pval->intval;
+		/*
+		 * Fast-charge mode ends charging at a high current, which suits
+		 * the stock cells at their higher voltage. At 4.45 V it would
+		 * leave an unidentified pack several percent short.
+		 */
+		chip->fastcharge_mode_enabled = pval->intval &&
+			!READ_ONCE(chip->replacement_profile_fallback);
 		break;
 	case POWER_SUPPLY_PROP_SYS_TERMINATION_CURRENT:
 		rc = fg_gen4_set_sys_termi_curr(fg, pval->intval);

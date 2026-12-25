@@ -28,7 +28,8 @@ qcom,alioth_replacement_safe {
 	qcom,jeita-cool-th= <150>;
 	qcom,use-bq-pump;
 	mi,six-pin-battery;
-	qcom,ffc-term-current-ma = <(-755)>;
+	/* Fast-charge mode is refused for this profile. Never end charging early. */
+	qcom,ffc-term-current-ma = <(-220)>;
 	qcom,fg-cc-cv-threshold-mv = <4440>;
 	/* Keep the existing 10 mV FG CC/CV-to-float headroom. */
 	qcom,fg-ffc-cc-cv-threshold-mv = <4440>;
