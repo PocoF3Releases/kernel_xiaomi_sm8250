@@ -136,7 +136,8 @@ void fts_tp_state_recovery(struct fts_ts_data *ts_data)
 	FTS_FUNC_ENTER();
 	/* wait tp stable */
 	fts_wait_tp_to_valid();
-	/* recover TP charger state 0x8B */
+	/* The reset clears the charger state 0x8B. The work below sets it again. */
+	ts_data->charger_mode = false;
 	/* recover TP glove state 0xC0 */
 	/* recover TP cover state 0xC1 */
 	fts_ex_mode_recovery(ts_data);
@@ -149,7 +150,6 @@ void fts_tp_state_recovery(struct fts_ts_data *ts_data)
 	fts_palm_mode_recovery(ts_data);
 #endif
 	/* set touch in charge mode or not */
-	ts_data->charger_mode = false;
 	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	FTS_FUNC_EXIT();
 }
@@ -1565,6 +1565,9 @@ static void fts_power_supply_work(struct work_struct *work)
 		return;
 	}
 #endif
+	/* A sleeping controller cannot be told. The resume queues this again. */
+	if (ts_data->suspended)
+		return;
 	pm_stay_awake(ts_data->dev);
 	mutex_lock(&ts_data->power_supply_lock);
 	charger_mode = power_supply_is_system_supplied() > 0;
@@ -1948,6 +1951,8 @@ static int fts_ts_resume(struct device *dev)
 		fts_power_source_resume(ts_data);
 #endif
 		fts_reset_proc(200);
+		/* The reset clears it. The work below sets it for the current cable. */
+		ts_data->charger_mode = false;
 	}
 
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
