@@ -2578,12 +2578,12 @@ static void aw8697_rtp_work_routine(struct work_struct *work)
 
 		//how to force exit this call
 		if (aw8697->is_custom_wave == 1 && aw8697->state) {
-			pr_err("%s buffer size %d, availbe size %d \n", __func__, aw8697->ram.base_addr >> 2, get_rb_avalible_size());
+			pr_debug("%s buffer size %d, availbe size %d \n", __func__, aw8697->ram.base_addr >> 2, get_rb_avalible_size());
 			while (get_rb_avalible_size() < aw8697->ram.base_addr && !rb_shoule_exit()) {
 			mutex_unlock(&aw8697->lock);
 			ret = wait_event_interruptible(aw8697->stop_wait_q, (get_rb_avalible_size() >= aw8697->ram.base_addr) || rb_shoule_exit());
 			pr_debug("%s  wakeup  \n", __func__);
-			pr_err("%s after wakeup sbuffer size %d, availbe size %d \n", __func__, aw8697->ram.base_addr >> 2, get_rb_avalible_size());
+			pr_debug("%s after wakeup sbuffer size %d, availbe size %d \n", __func__, aw8697->ram.base_addr >> 2, get_rb_avalible_size());
 			if (ret == -ERESTARTSYS) {
 			pr_err("%s wake up by signal return erro\n", __func__);
 			return ;
