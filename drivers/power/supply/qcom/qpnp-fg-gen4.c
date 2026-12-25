@@ -360,6 +360,7 @@ struct fg_gen4_chip {
 	bool			replacement_profile_fallback;
 	struct thermal_zone_device *replacement_tz[FG_GEN4_MAX_REPL_TEMP_ZONES];
 	int			replacement_temp_notified;
+	bool			replacement_temp_warned;
 	int			cl_max_cap_inc_normal;
 	int			profile_max_voltage_uv;
 	int                     hw_country;
@@ -932,17 +933,22 @@ static int fg_gen4_get_battery_temp(struct fg_dev *fg, int *val)
 #define REPL_BOARD_TEMP_MIN_DECIDEGC	(-400)
 #define REPL_BOARD_TEMP_MAX_DECIDEGC	1200
 
+/* Below this the charging current is reduced, as in the profile's JEITA table. */
+#define REPL_BOARD_COOL_DECIDEGC	150
+
 /*
  * Unidentified replacement packs may not carry a thermistor matching the
  * shared profile, so their reading cannot be trusted to show heating.
  * Report at least the hottest valid board thermistor near the battery.
+ * The charger heats up long before the cell does, so in the cold the
+ * coldest board thermistor decides: the cell is not warmer than the board.
  * Identified packs and the FG's internal algorithms keep the pack reading.
  */
 static int fg_gen4_get_reported_batt_temp(struct fg_dev *fg, int *val)
 {
 	struct fg_gen4_chip *chip = container_of(fg, struct fg_gen4_chip, fg);
 	struct thermal_zone_device *tz;
-	int i, rc, board_temp;
+	int i, rc, board_temp, hottest = INT_MIN, coldest = INT_MAX;
 
 	rc = fg_gen4_get_battery_temp(fg, val);
 	if (rc < 0 || fg->fake_temp != -EINVAL ||
@@ -968,9 +974,22 @@ static int fg_gen4_get_reported_batt_temp(struct fg_dev *fg, int *val)
 		    board_temp > REPL_BOARD_TEMP_MAX_DECIDEGC)
 			continue;
 
-		*val = max(*val, board_temp);
+		hottest = max(hottest, board_temp);
+		coldest = min(coldest, board_temp);
 	}
 
+	if (hottest == INT_MIN) {
+		/* Without a board reading, heating of this pack goes unnoticed. */
+		if (chip->dt.replacement_temp_zone_count && fg->soc_reporting_ready &&
+		    !chip->replacement_temp_warned) {
+			chip->replacement_temp_warned = true;
+			pr_warn("No board temperature for the replacement battery, using its own reading\n");
+		}
+		return 0;
+	}
+
+	chip->replacement_temp_warned = false;
+	*val = max(*val, coldest < REPL_BOARD_COOL_DECIDEGC ? coldest : hottest);
 	return 0;
 }
 
