@@ -1561,7 +1561,7 @@ static void fts_power_supply_work(struct work_struct *work)
 		return;
 #if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
 	if (ts_data->pm_suspend) {
-		FTS_ERROR("TP is in suspend mode, don't set usb status!");
+		FTS_DEBUG("TP is in suspend mode, don't set usb status!");
 		return;
 	}
 #endif
