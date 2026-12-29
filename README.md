@@ -12,7 +12,7 @@ The Linux 4.19 kernel of our Android 17 sources for the POCO F3, Redmi K40 and M
 | Anti-flicker | DC dimming follows the brightness slider, works together with night light, and keeps dark shades and colors. |
 | Heat | The screen can dim and leave high brightness mode when the phone is hot. Each of these has its own switch in the driver. |
 | Wi-Fi | Downloads send fewer small replies (TCP ACKs) that compete with the data. This helps most when packets arrive out of order. `net.ipv4.tcp_ack_spacing_us` sets the spacing, `0` turns it off. |
-| Touch | Game touch settings come back after the screen was off. The charger noise filter follows the USB cable, also after sleep. |
+| Touch | Game touch settings come back after the screen was off. The charger noise filter follows the USB cable, also after sleep. It is off while the screen is dark, so double-tap to wake also works on the cable. |
 | Vibration | Xiaomi's own AW8697 driver for this phone, with checks for bad input and failed writes. |
 | Batteries | Extra profiles for replacement batteries. If the battery is not recognized, sensors on the board keep its reported temperature from being too low. |
 | USB | Android's webcam mode can read the video formats. The phone stops offering power again and again to a computer that is switched off. |
