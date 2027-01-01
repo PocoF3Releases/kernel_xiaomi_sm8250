@@ -167,7 +167,12 @@ extern struct sde_dbg_reglog *sde_dbg_base_reglog;
 /**
  * SDE_REG_LOG - Write register write to the register log
  */
+#ifdef CONFIG_DEBUG_FS
 #define SDE_REG_LOG(blk_id, val, addr) sde_reglog_log(blk_id, val, addr)
+#else
+#define SDE_REG_LOG(blk_id, val, addr) \
+	do { if (0) sde_reglog_log(blk_id, val, addr); } while (0)
+#endif
 
 /**
  * SDE_EVT32 - Write a list of 32bit values to the event log, default area
